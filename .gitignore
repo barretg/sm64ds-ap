@@ -1,0 +1,7 @@
+ref/
+run/
+build/
+*.nds
+*.sav
+__pycache__/
+*.apworld

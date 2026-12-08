@@ -1,0 +1,313 @@
+// Archipelago support for the SM64DS PC port.
+//
+// The AP client (Python) owns the multiworld connection. This DLL talks to it
+// over loopback TCP with one text command per line:
+//   client -> game:  V <name> <index> <value> | GO | M <text> | KILL | LIFE <n> | COIN <n>
+//   game -> client:  HELLO <ver> | L <location> | DEATH | GOAL | AT <sublevel> <character>
+// The client always sends complete state (never deltas), so reconnecting is safe.
+//
+// "Collected in the save" means "location checked"; what the player OWNS comes
+// only from the client. The two are kept apart by the hooks below.
+#define _CRT_SECURE_NO_WARNINGS
+#include <winsock2.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "modapi.h"
+#include "hook.h"
+#include "blocks.h"
+
+typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int8_t s8;
+static const SM64DSModApi *A;
+#define LOG(...) A->log(A, __VA_ARGS__)
+
+// ---- location ids (offsets; the world adds its base id) ----
+enum { LOC_STAR = 0, LOC_KEY = 300, LOC_SWITCH = 310, LOC_CANNON = 320, LOC_RABBIT = 400, LOC_SILVER = 500, LOC_BLOCK = 800, LOC_MAX = 1000 };
+enum { COURSES = 30, KEY_FIRST_CHAR = 2 };
+
+// ---- game memory ----
+#pragma pack(push, 1)
+struct Save { u32 magic, flags1, flags2, rabbits, cannons; u8 stars[30], coins[15], character, ctrl; };
+struct Gate { s8 stars, flag; s8 rest[0]; };
+#pragma pack(pop)
+static Save *save; static s8 *subl; static u8 *gameMode; static s8 *lives; static void **players; static s8 *stageStars; static u8 *starId;
+static const s8 LEVEL_OF[52] = {-1,29,29,29,29,29,0,1,2,2,3,3,4,5,6,6,7,7,8,9,9,10,11,11,12,12,12,13,14,21,22,23,24,25,26,15,15,16,16,17,17,-1,28,27,18,18,19,19,20,20,29,29};
+static int course() { int s = *subl; return s >= 0 && s < 52 ? LEVEL_OF[s] : -1; }
+template <class T> static T &at(void *p, int off) { return *(T *)((u8 *)p + off); }
+
+// ---- state from the client ----
+struct State {
+    int ready, stars, keys, chars = 8, sw, start = 3, minigames;
+    int moverando, capsanity, silversanity, cannonsanity, minigamekeys, switchrando, swdone, keydone;
+    int moves[4], caps[3], cannons, silver[COURSES], gate[4] = {12, 30, 50, 80}, checked[COURSES];
+} st, in;
+static struct { const char *name; int *base; int n; } VARS[] = {
+#define V1(x) {#x, (int *)&in.x, 1}
+#define VN(x) {#x, (int *)in.x, int(sizeof in.x / 4)}
+    V1(stars), V1(keys), V1(chars), V1(sw), V1(start), V1(minigames), V1(moverando), V1(capsanity), V1(silversanity),
+    V1(cannonsanity), V1(minigamekeys), V1(switchrando), V1(swdone), V1(keydone), V1(cannons), VN(moves), VN(caps), VN(silver), VN(gate), VN(checked)};
+
+// ---- connection ----
+static SOCKET sock = INVALID_SOCKET; static bool up; static int retry, port; static char rx[16384]; static int rxn;
+static u8 sent[LOC_MAX];
+static char toast[4][120]; static int toastT[4];
+static void say(const char *s) {
+    for (int i = 0; i < 3; ++i) { memcpy(toast[i], toast[i + 1], 120); toastT[i] = toastT[i + 1]; }
+    strncpy(toast[3], s, 119); toastT[3] = 180; LOG("%s", s);
+}
+static void tx(const char *f, ...) {
+    char b[256]; va_list a; va_start(a, f); int n = vsnprintf(b, 250, f, a); va_end(a); b[n++] = '\n';
+    if (up) send(sock, b, n, 0);
+}
+static void check(int loc) { if (loc >= 0 && loc < LOC_MAX && !sent[loc]) { sent[loc] = 1; tx("L %d", loc); LOG("check %d", loc); } }
+static bool active() { return st.ready && *gameMode == 0; }
+
+static int wantKill, lastLives = -1; static void (*killPlayer)();
+static void line(char *s) {
+    char n[32]; int i, v;
+    if (sscanf(s, "V %31s %d %d", n, &i, &v) == 3) {
+        for (auto &x : VARS) if (!strcmp(x.name, n) && i >= 0 && i < x.n) x.base[i] = v;
+    } else if (!strcmp(s, "GO")) { in.ready = 1; st = in; }
+    else if (s[0] == 'M' && s[1] == ' ') say(s + 2);
+    else if (!strcmp(s, "KILL")) wantKill = 600;
+    else if (sscanf(s, "LIFE %d", &v) == 1) { int l = *lives + v; *lives = s8(l > 99 ? 99 : l); }
+}
+static void net() {
+    if (!port) return;
+    if (sock == INVALID_SOCKET) {
+        if (retry-- > 0) return;
+        retry = 60; sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP); if (sock == INVALID_SOCKET) return;
+        u_long nb = 1; ioctlsocket(sock, FIONBIO, &nb);
+        sockaddr_in a = {}; a.sin_family = AF_INET; a.sin_port = htons(u16(port)); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        connect(sock, (sockaddr *)&a, sizeof a); return;
+    }
+    if (!up) {
+        fd_set w, e; FD_ZERO(&w); FD_ZERO(&e); FD_SET(sock, &w); FD_SET(sock, &e); timeval t = {0, 0};
+        select(0, 0, &w, &e, &t);
+        if (FD_ISSET(sock, &w)) { up = true; rxn = 0; memset(sent, 0, sizeof sent); tx("HELLO 1"); LOG("client connected"); }
+        else if (FD_ISSET(sock, &e) || ++retry > 300) { closesocket(sock); sock = INVALID_SOCKET; retry = 60; }
+        return;
+    }
+    for (;;) {
+        int n = recv(sock, rx + rxn, int(sizeof rx - 1 - rxn), 0);
+        if (n > 0) {
+            rxn += n; rx[rxn] = 0; char *p = rx, *e;
+            while ((e = strchr(p, '\n'))) { *e = 0; if (e > p && e[-1] == '\r') e[-1] = 0; line(p); p = e + 1; }
+            rxn -= int(p - rx); memmove(rx, p, rxn);
+            if (rxn >= int(sizeof rx) - 1) rxn = 0;
+        } else if (n < 0 && WSAGetLastError() == WSAEWOULDBLOCK) return;
+        else { closesocket(sock); sock = INVALID_SOCKET; up = false; retry = 60; say("Lost the Archipelago client"); return; }
+    }
+}
+
+// ---- moves ----
+enum Move { TRIPLE, LONGJUMP, BACKFLIP, SIDEFLIP, WALLKICK, DIVE, POUND, PUNCH, KICK, CLIMB, LEDGE, FLUTTER, TONGUE };
+static bool can(void *pl, Move m) {
+    if (!active() || !st.moverando) return true;
+    int c = at<u32>(pl, 8) & 0xff;                 // param1: the character being played (hats included)
+    return c > 3 || (st.moves[c] >> m & 1);
+}
+static void *S_walk, *S_jump, *S_fall, *S_side, *S_back, *S_long, *S_punch, *S_pound, *S_dive, *S_sweep, *S_slide, *S_wall, *S_hang, *S_yoshi, *S_swallow, *S_wind, *S_fly;
+static int(__fastcall *o_change)(void *, int, void *);
+static int __fastcall h_change(void *pl, int, void *s) {
+    void *cur = at<void *>(pl, 0x370);
+    if (s == S_side && !can(pl, SIDEFLIP) || s == S_back && !can(pl, BACKFLIP) || s == S_long && !can(pl, LONGJUMP)) s = S_jump;
+    else if (s == S_wall && !can(pl, WALLKICK) || s == S_hang && !can(pl, LEDGE)) s = S_fall;
+    else if (s == S_punch && !can(pl, PUNCH) || (s == S_sweep || s == S_slide) && !can(pl, KICK) || s == S_pound && !can(pl, POUND)) return 0;
+    else if (s == S_dive && cur != S_wind && cur != S_fly && !can(pl, DIVE)) return 0;   // those two land in the dive slide
+    else if (s == S_yoshi && cur != S_yoshi && cur != S_swallow && !at<void *>(pl, 0x360) && !can(pl, TONGUE)) return 0;
+    if (s == S_jump && at<u8>(pl, 0x6e1) == 1 && !can(pl, TRIPLE)) at<u16>(pl, 0x6a8) = 0;  // combo timer: next stage would be 2
+    return o_change(pl, 0, s);
+}
+static int(__fastcall *o_ledge)(void *, int); static int __fastcall h_ledge(void *p, int) { return can(p, LEDGE) ? o_ledge(p, 0) : 0; }
+static int(__fastcall *o_grate)(void *, int); static int __fastcall h_grate(void *p, int) { return can(p, CLIMB) ? o_grate(p, 0) : 0; }
+static int(__fastcall *o_climb)(void *, int, void *); static int __fastcall h_climb(void *p, int, void *c) { return can(p, CLIMB) ? o_climb(p, 0, c) : 0; }
+static void(__fastcall *o_flutter)(void *, int);
+static void __fastcall h_flutter(void *p, int) { if (!can(p, FLUTTER)) at<u8>(p, 0x6e5) = 0; o_flutter(p, 0); }   // mStateWork arms the flutter
+
+// ---- stars, keys, cannons, minigames, blocks ----
+// The last door and the endless stairs compare against a literal 80, so inside them
+// the count is mapped to 80 or at most 79 for the configured cost.
+static bool final80;
+static u8(*o_numstars)();
+static u8 h_numstars() {
+    if (!active()) return o_numstars();
+    if (final80) return u8(st.stars >= st.gate[3] ? 80 : st.stars < 79 ? st.stars : 79);
+    return u8(st.stars > 255 ? 255 : st.stars);
+}
+static int(__fastcall *o_stairs)(void *, int); static int __fastcall h_stairs(void *p, int) { final80 = true; int r = o_stairs(p, 0); final80 = false; return r; }
+static int(__fastcall *o_stairbgm)(void *, int); static int __fastcall h_stairbgm(void *p, int) { final80 = true; int r = o_stairbgm(p, 0); final80 = false; return r; }
+static bool(__fastcall *o_gate)(void *, int, void *);
+static bool __fastcall h_gate(void *g, int, void *pl) { final80 = at<u32>(g, 8) == 3; bool r = o_gate(g, 0, pl); final80 = false; return r; }
+static void(__fastcall *o_key)(void *, int, void *);
+static void __fastcall h_key(void *k, int e, void *pl) {
+    int kind = at<u32>(k, 8) & 7; o_key(k, e, pl);
+    if (active() && kind <= 4) check(LOC_KEY + kind);
+}
+static void(__fastcall *o_last)(void *, int, void *);
+static void __fastcall h_last(void *k, int e, void *pl) { if (active()) tx("GOAL"); o_last(k, e, pl); }
+static bool inLid;
+static int(*o_cannon)();
+static int h_cannon() {       // the lid asks "is it open?" (owned); the buddy asks "did we talk?" (checked)
+    int c = course(); return active() && st.cannonsanity && inLid && c >= 0 ? st.cannons >> c & 1 : o_cannon();
+}
+static int(__fastcall *o_lidinit)(void *, int);
+static int __fastcall h_lidinit(void *p, int) { inLid = true; int r = o_lidinit(p, 0); inLid = false; return r; }
+static int(*o_mg)(int); static int h_mg(int n) { return active() && st.minigamekeys && n >= 0 && n < 28 ? st.minigames >> n & 1 : o_mg(n); }
+static int(*o_silver)();
+static int h_silver() {      // the reward star appears at 5; with silversanity that means 5 received
+    int c = course(); if (!active() || !st.silversanity || c < 0) return o_silver();
+    return st.silver[c] >= 5 ? 5 : 0;
+}
+static void(__fastcall *o_1up)(void *, int);
+static void __fastcall h_1up(void *b, int e) {
+    int x = at<int>(b, 0x5c) >> 12, z = at<int>(b, 0x64) >> 12;
+    for (auto &k : BLOCKS) if (k.sub == *subl && abs(k.x - x) < 8 && abs(k.z - z) < 8 && active()) { check(LOC_BLOCK + k.id); break; }
+    o_1up(b, e);
+}
+
+// ---- hats ----
+static bool hatLocked(int who) {
+    int c = course(); return active() && st.capsanity && who >= 0 && who < 3 && c >= 0 && who != save->character && !(st.caps[who] >> c & 1);
+}
+// A locked hat is invisible and cannot be touched or eaten; it appears the moment its item arrives.
+static int(__fastcall *o_caprender)(void *, int);
+static int __fastcall h_caprender(void *c, int) { return hatLocked(at<int>(c, 0x3f4)) ? 1 : o_caprender(c, 0); }
+static void(__fastcall *o_captouch)(void *, int);                
+static void __fastcall h_captouch(void *c, int) { if (!hatLocked(at<int>(c, 0x3f4))) o_captouch(c, 0); }
+static void(__fastcall *o_capegg)(void *, int, void *);
+static void __fastcall h_capegg(void *c, int, void *pl) { if (!hatLocked(at<int>(c, 0x3f4))) o_capegg(c, 0, pl); }
+
+// ---- per frame ----
+static const int gateStride = 6; static Gate *gates; static void selftest(void *); static bool linkKill; static int lastSub = -1, lastCh = -1, peakSilver;
+static void reconcile() {
+    Save &s = *save;
+    // Skip the castle-entry prologue: intro seen, front-door key held and used.
+    s.flags2 |= 0x80 | 0x20000; s.flags1 |= 0x40 | 0x2000;
+    // Keys/characters: key bit (2<<k), door-used bit (0x100<<k), unlocked bit.
+    for (int k = 0; k < 5; ++k) {
+        // Dire, Dire Docks removes the submarine once this bit is set. That must follow
+        // beating Fire Sea (the location), not owning the item, or star 1 could vanish.
+        bool own = k == 1 && *subl == 18 ? st.keydone >> 1 & 1 || sent[LOC_KEY + 1] : k < KEY_FIRST_CHAR ? st.keys >> k & 1 : st.chars >> (k - KEY_FIRST_CHAR) & 1;
+        u32 bits = k < KEY_FIRST_CHAR ? 2u << k : (2u << k) | (0x100u << k);
+        if (own) s.flags1 |= bits; else s.flags1 &= ~((2u << k) | (0x100u << k));
+    }
+    s.flags2 = (s.flags2 & ~15u) | (st.chars & 15);
+    // Checked locations live in the save; the server's copy repairs a lost save.
+    for (int c = 0; c < COURSES; ++c) {
+        s.stars[c] |= u8(st.checked[c]);
+        for (int b = 0; b < 8; ++b) if (s.stars[c] >> b & 1) check(LOC_STAR + c * 8 + b);
+        if (c < 15 && s.cannons >> c & 1) check(LOC_CANNON + c);
+    }
+    if (s.cannons >> 26 & 1) check(LOC_CANNON + 26);
+    for (int i = 0; i < 28; ++i) if (s.rabbits >> i & 1) check(LOC_RABBIT + i);
+    if (st.switchrando) {
+        // Inside the switch palace the bit is the physical switch until it has been pressed (level() clears it).
+        if (*subl == 31 && !st.swdone && !sent[LOC_SWITCH]) { if (s.flags1 >> 31) check(LOC_SWITCH); }
+        if (*subl != 31 || st.swdone || sent[LOC_SWITCH]) s.flags1 = (s.flags1 & 0x7fffffff) | u32(st.sw) << 31;
+    }
+    for (int i = 0; i < 3; ++i) ((u8 *)gates)[gateStride * i] = u8(st.gate[i] == 80 ? 79 : st.gate[i]);   // 80 marks the last door
+}
+static void frame(void *) {
+    net();
+    if (!active()) return;
+    int sub = *subl, c = course(); void *pl = players[0];
+    if (sub < 1 || !pl) return;
+    reconcile();
+#ifdef AP_SELFTEST
+    selftest(pl);
+#endif
+    int n = stageStars[0]; if (sub != lastSub || !n) peakSilver = 0;
+    if (st.silversanity && c >= 0) while (peakSilver < n && peakSilver < 5) check(LOC_SILVER + c * 8 + peakSilver++);
+    if (!(st.chars >> save->character & 1)) {      // started as, or switched to, someone not owned
+        save->character = u8(st.chars >> st.start & 1 ? st.start : 3);
+        LOG("character not owned; reloading as %d", save->character); A->level_load(A, sub, 0, *starId ? *starId : 1); return;
+    }
+    if (*lives < lastLives && !linkKill) tx("DEATH");
+    if (*lives != lastLives) { linkKill = false; lastLives = *lives; }
+    if (wantKill && --wantKill && at<void *>(pl, 0x370) == S_walk) { wantKill = 0; linkKill = true; killPlayer(); }
+    if (sub != lastSub || save->character != lastCh) { tx("AT %d %d", sub, save->character); lastSub = sub; lastCh = save->character; }
+}
+static void level(int, void *) { lastSub = -1; }          // runs after the objects exist
+static void (*o_load)(void *, u32, void *);
+static void h_load(void *ovl, u32 ent, void *kc) {          // runs before: actors read these bits as they spawn
+    if (active()) {
+        if (*subl == 31 && st.switchrando && !st.swdone && !sent[LOC_SWITCH]) save->flags1 &= 0x7fffffff;
+        if (!(st.chars >> save->character & 1)) save->character = u8(st.chars >> st.start & 1 ? st.start : 3);
+        reconcile();
+    }
+    o_load(ovl, ent, kc);
+}
+
+#ifdef AP_SELFTEST   // build with EXTRA=/DAP_SELFTEST: request each move in a live level and log the state we land in
+static void selftest(void *pl) {
+    static void *star; static int t, i;
+    if (i > 14 && star) { int k = t % 30; BYTE vk = t / 30 % 2 ? VK_SPACE : 'X'; if (k == 0) keybd_event(vk, BYTE(MapVirtualKeyA(vk, 0)), 0, 0); if (k == 6) keybd_event(vk, BYTE(MapVirtualKeyA(vk, 0)), KEYEVENTF_KEYUP, 0); }
+    if (++t % 40 || t < 200) return;
+    static struct { const char *n; void **s; } M[] = {{"sideflip", &S_side}, {"backflip", &S_back}, {"longjump", &S_long}, {"punch", &S_punch},
+        {"pound", &S_pound}, {"dive", &S_dive}, {"sweep", &S_sweep}, {"slidekick", &S_slide}, {"wallslide", &S_wall}, {"tongue", &S_yoshi}};
+    if (i >= 10) { if (i++ == 10) { LOG("selftest: silver=%d numstars=%d cannon=%d mg0=%d gate0=%d", ((int(*)())A->symbol(A, "_NumVsStarsObtained"))(),
+        ((u8(*)())A->symbol(A, "?NumStars@@YAEXZ"))(), ((int(*)())A->symbol(A, "_IsCannonOpenInCurLevel"))(), ((int(*)(int))A->symbol(A, "?func_02013638@@YAHH@Z"))(0), *(u8 *)gates); if (getenv("AP_STAR")) { void *p = &at<int>(pl, 0x5c); float v[3]; for (int k = 0; k < 3; ++k) v[k] = ((int *)p)[k] / 4096.f; star = A->actor_spawn(A, 0xb2, atoi(getenv("AP_STAR")), v, 0); LOG("selftest: star %p", star); } else wantKill = 600; }
+        else if (i == 13 && star) LOG("selftest: Collect -> %d", ((int(__fastcall *)(void *, int, void *))A->symbol(A, "?Collect@daStar_c@@QAEHPAX@Z"))(star, 0, pl));
+        else if (i % 3 == 0) { void *q = at<void *>(pl, 0x370); LOG("selftest: sublevel %d state %s", *subl, q == S_walk ? "walk" : q == S_jump || q == S_fall ? "jump/fall" : q == S_punch ? "punch" : q == A->symbol(A, "_data_ov002_0211022c") ? "NO CONTROL" : q == A->symbol(A, "__ZN7daPly_c7ST_WAITE") ? "idle" : "other"); }; return; }
+    auto change = (int(__fastcall *)(void *, int, void *))A->symbol(A, "?ChangeState@daPly_c@@QAEHAAUState@1@@Z");
+    change(pl, 0, S_walk); change(pl, 0, *M[i].s); void *r = at<void *>(pl, 0x370);
+    LOG("selftest: %s -> %s", M[i].n, r == *M[i].s ? "done" : r == S_jump ? "plain jump" : r == S_fall ? "fall" : r == S_walk ? "ignored" : "other");
+    change(pl, 0, S_walk); ++i;
+}
+#endif
+static void draw(const SM64DSDraw *d, void *) {
+    int y = d->h - 14;
+    for (int i = 3; i >= 0; --i) {
+        if (toastT[i] <= 0) continue;
+        --toastT[i]; y -= 12;
+        d->text(d, 7, y + 1, 1, 0xff000000, toast[i]); d->text(d, 6, y, 1, 0xffffffff, toast[i]);
+    }
+}
+
+// ---- setup ----
+static int missing;
+static void *sym(const char *n) { void *p = A->symbol(A, n); if (!p) { ++missing; LOG("missing symbol %s", n); } return p; }
+template <class F> static void hook(const char *n, void *h, F *o) {
+    void *t = sym(n); if (t && !hook_install(t, h, (void **)o)) { ++missing; LOG("cannot hook %s", n); }
+}
+extern "C" __declspec(dllexport) int sm64ds_mod_main(const SM64DSModApi *a) {
+    A = a; if (a->version < 3 || a->size < 0xa0) return 1;
+    char b[16]; if (GetEnvironmentVariableA("SM64DS_AP_PORT", b, 16)) port = atoi(b);
+    if (!port) { LOG("not started from the Archipelago launcher: playing the plain game"); return 0; }
+    save = (Save *)sym("_data_0209caa0"); subl = (s8 *)sym("_gCurrentSublevel"); gameMode = (u8 *)sym("_gGameMode");
+    lives = (s8 *)sym("_gNumLives"); players = (void **)sym("_gPlayers"); stageStars = (s8 *)sym("_gNumStageStars");
+    starId = (u8 *)sym("_gCurrentStarId"); killPlayer = (void (*)())sym("_KillPlayer");
+    gates = (Gate *)sym("?data_ov100_02148390@@3PAUdaStarGateInfo@@A");
+    struct { void **p; const char *n; } S[] = {
+        {&S_walk, "0211013c"}, {&S_jump, "0211019c"}, {&S_fall, "021101b4"}, {&S_side, "021101e4"}, {&S_back, "0211052c"}, {&S_long, "0211055c"},
+        {&S_punch, "02110574"}, {&S_pound, "021105a4"}, {&S_dive, "021105bc"}, {&S_sweep, "0211061c"}, {&S_slide, "02110634"},
+        {&S_wall, "021103ac"}, {&S_hang, "0210ffec"}, {&S_yoshi, "02110034"}, {&S_swallow, "0211004c"}, {&S_wind, "02110274"},
+        {&S_fly, "02110214"}};
+    for (auto &x : S) { char n[40]; snprintf(n, 40, "_data_ov002_%s", x.n); *x.p = sym(n); }
+    if (missing) { LOG("this game version is not supported by this Archipelago mod"); return 2; }
+    hook("?ChangeState@daPly_c@@QAEHAAUState@1@@Z", (void *)h_change, &o_change);
+    hook("?LoadClsnAndObjects@dScStage_c@@SAXAAULVL_Overlay@@IAAUdBgW_Kc@@@Z", (void *)h_load, &o_load);
+    hook("?func_ov002_020d0580@daPly_c@@QAEHXZ", (void *)h_ledge, &o_ledge);
+    hook("?func_ov002_020cef84@daPly_c@@QAEHXZ", (void *)h_grate, &o_grate);
+    hook("?StartClimb@daPly_c@@QAEHPAUdCc_c@@@Z", (void *)h_climb, &o_climb);
+    hook("?func_ov002_020e1c20@daPly_c@@QAEXXZ", (void *)h_flutter, &o_flutter);
+    hook("?NumStars@@YAEXZ", (void *)h_numstars, &o_numstars);
+    hook("?func_ov002_020c0fb4@daPly_c@@QAEHXZ", (void *)h_stairs, &o_stairs);
+    hook("?Behavior@daMugenBGM_c@@UAEHXZ", (void *)h_stairbgm, &o_stairbgm);
+    hook("?St_Wait_Main@daStarGate_c@@QAE_NPAUdaPly_c@@@Z", (void *)h_gate, &o_gate);
+    hook("?func_ov089_02131df4@daObjKey_c@@QAEXAAUdaPly_c@@@Z", (void *)h_key, &o_key);
+    hook("?func_ov089_02131dcc@daObjKey_c@@QAEXAAUdaPly_c@@@Z", (void *)h_last, &o_last);
+    hook("_IsCannonOpenInCurLevel", (void *)h_cannon, &o_cannon);
+    hook("?InitResources@daObjCannonShutter_c@@UAEHXZ", (void *)h_lidinit, &o_lidinit);
+    hook("?func_02013638@@YAHH@Z", (void *)h_mg, &o_mg);
+    hook("_NumVsStarsObtained", (void *)h_silver, &o_silver);
+    hook("?SpawnPrize1Up@daObjHatenaBlock_c@@QAEXXZ", (void *)h_1up, &o_1up);
+    hook("?Render@daObjMarioCap_c@@UAEHXZ", (void *)h_caprender, &o_caprender);
+    hook("?CheckTouch@daObjMarioCap_c@@QAEXXZ", (void *)h_captouch, &o_captouch);
+    hook("?OnTurnIntoEgg@daObjMarioCap_c@@UAEXAAUdaPly_c@@@Z", (void *)h_capegg, &o_capegg);
+    if (missing) { LOG("this game version is not supported by this Archipelago mod"); return 3; }
+    WSADATA w; WSAStartup(0x202, &w);
+    a->on_frame(a, frame, 0); a->on_level_load(a, level, 0); a->on_draw(a, draw, 0);
+    LOG("Archipelago mod ready on game %s, client port %d", a->game_version, port);
+    return 0;
+}

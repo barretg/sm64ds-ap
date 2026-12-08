@@ -1,0 +1,3 @@
+{ "id": "archipelago", "name": "Archipelago", "version": "0.1.0", "kind": "code",
+  "game": "1.1.0", "minGameVersion": "1.1.0", "api": 3, "authors": ["sm64ds-ap"], "credits": [],
+  "summary": "Archipelago multiworld randomizer support." }
