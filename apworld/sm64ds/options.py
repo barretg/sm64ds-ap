@@ -22,9 +22,11 @@ class MoveRandomizer(DefaultOnToggle):
 
 class StartingMoves(Range):
     """How many moves your starting character begins with when moves are randomized.
-    The first is always a high jump (triple jump, backflip or side flip), the second a way to grab or eat."""
+    The first is always a high jump (triple jump, backflip or side flip), the second a way to grab or eat.
+    0 means no moves at all: just walking, swimming and the basic jump (including the double jump).
+    If that leaves nothing to find in your first course, 1-Up Mushroom checks are switched on for you."""
     display_name = "Starting Moves"
-    range_start = 2
+    range_start = 0
     range_end = 8
     default = 3
 
@@ -67,6 +69,31 @@ class BuddyChecks(Toggle):
 class OneUpBlocks(Toggle):
     """Blocks containing a 1-Up are checks (24)."""
     display_name = "Randomize 1-Up Blocks"
+
+
+class OneUpMushrooms(DefaultOnToggle):
+    """1-Up Mushrooms placed in the courses are checks, including hidden ones that appear when you walk through
+    a certain spot or collect a ring of coins. The ones that race away from you down slides are not included."""
+    display_name = "1-Up Mushroom Checks"
+
+
+class AreaRandomizer(Choice):
+    """Randomize Entrances. Same choices as Super Mario 64.
+
+    Off - every entrance leads where it normally does.
+    Courses Only - shuffle the main course entrances (Tiny-Huge Island's two paintings are separate entrances).
+    Courses and Secrets Separate - also shuffle the secrets among themselves: the castle's secret areas, Bowser in the
+    Dark World and the Fire Sea, and the Goomboss, Big Boo and Chief Chilly levels.
+    Courses and Secrets - everything above in one pool.
+
+    Bowser in the Sky never moves and your first entrance always leads to a main course. Doors keep their own requirements,
+    and leaving a course returns you to the entrance you used. Away from its own entrance, Tick Tock Clock alternates
+    between slow and stopped each visit."""
+    display_name = "Entrance Randomizer"
+    option_Off = 0
+    option_Courses_Only = 1
+    option_Courses_and_Secrets_Separate = 2
+    option_Courses_and_Secrets = 3
 
 
 class ProgressiveKeys(DefaultOnToggle):
@@ -125,6 +152,8 @@ class SM64DSOptions(PerGameCommonOptions):
     coin_stars: CoinStars
     buddy_checks: BuddyChecks
     one_up_blocks: OneUpBlocks
+    one_up_mushrooms: OneUpMushrooms
+    area_rando: AreaRandomizer
     progressive_keys: ProgressiveKeys
     amount_of_stars: AmountOfStars
     first_door: FirstDoor
@@ -136,6 +165,6 @@ class SM64DSOptions(PerGameCommonOptions):
 
 option_groups = [
     OptionGroup("Characters", [StartingCharacter, MoveRandomizer, StartingMoves, CharacterHats]),
-    OptionGroup("Checks", [SilverStarSanity, MinigameKeys, CoinStars, BuddyChecks, OneUpBlocks]),
-    OptionGroup("Stars and Keys", [ProgressiveKeys, AmountOfStars, FirstDoor, BasementDoor, ThirdFloorDoor, FinalDoor]),
+    OptionGroup("Checks", [SilverStarSanity, MinigameKeys, CoinStars, BuddyChecks, OneUpBlocks, OneUpMushrooms]),
+    OptionGroup("Stars and Keys", [AreaRandomizer, ProgressiveKeys, AmountOfStars, FirstDoor, BasementDoor, ThirdFloorDoor, FinalDoor]),
 ]

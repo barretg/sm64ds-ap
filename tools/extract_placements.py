@@ -2,7 +2,7 @@
 """Dump actor placements for every sublevel from the decomp's level sources.
 
 Usage: extract_placements.py <decomp root> [ACTOR_NAME ...]
-Prints: sublevel, star filter, actor, param, x, y, z (as JSON lines)
+Prints: sublevel, star filter, actor, param, x, y, z, y rotation (as JSON lines)
 """
 import json, re, sys
 from pathlib import Path
@@ -37,4 +37,4 @@ for sub in range(52):
                 else: a, par, pos = -10, int.from_bytes(bytes(e[5:9]), 'big'), e[0:3]
                 name = {-9: 'DOORENTRY', -10: 'EXIT'}.get(a) or names.get(a, hex(a))
                 if want and name not in want: continue
-                print(json.dumps([sub, star, name, par, *map(s16, pos)]))
+                print(json.dumps([sub, star, name, par, *map(s16, pos), s16(e[5]) if cat == 0 else 0]))

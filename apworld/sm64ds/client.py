@@ -177,7 +177,8 @@ class SM64DSContext(CommonContext):
             "keys": int(keys >= 1 or "Basement Key" in got) | int(keys >= 2 or "Second Floor Key" in got) << 1,
             "chars": sum(1 << i for i, c in enumerate(CHARACTERS) if c in got),
             "moverando": sd["randomize_moves"], "capsanity": int(sd["character_hats"] > 0), "silversanity": sd["silver_star_sanity"],
-            "cannonsanity": sd["buddy_checks"], "minigamekeys": sd["minigame_keys"], "switchrando": 1}.items()}
+            "cannonsanity": sd["buddy_checks"], "minigamekeys": sd["minigame_keys"], "switchrando": 1, "shuffle": int(sd.get("area_rando", 0) > 0)}.items()}
+        v["entr"] = {int(e): d for e, d in sd.get("AreaRando", {}).items()}
         v["gate"] = dict(enumerate(sd["gates"]))
         v["moves"], v["caps"], v["silver"] = dict.fromkeys(range(4), 0), dict.fromkeys(range(3), 0), {}
         cannons = minigames = 0

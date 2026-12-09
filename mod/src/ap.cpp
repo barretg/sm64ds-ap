@@ -15,13 +15,14 @@
 #include "modapi.h"
 #include "hook.h"
 #include "blocks.h"
+#include "oneups.h"
 
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int8_t s8;
 static const SM64DSModApi *A;
 #define LOG(...) A->log(A, __VA_ARGS__)
 
 // ---- location ids (offsets; the world adds its base id) ----
-enum { LOC_STAR = 0, LOC_KEY = 300, LOC_SWITCH = 310, LOC_CANNON = 320, LOC_RABBIT = 400, LOC_SILVER = 500, LOC_BLOCK = 800, LOC_MAX = 1000 };
+enum { LOC_STAR = 0, LOC_KEY = 300, LOC_SWITCH = 310, LOC_CANNON = 320, LOC_RABBIT = 400, LOC_SILVER = 500, LOC_BLOCK = 800, LOC_ONEUP = 850, LOC_MAX = 1000 };
 enum { COURSES = 30, KEY_FIRST_CHAR = 2 };
 
 // ---- game memory ----
@@ -38,13 +39,13 @@ template <class T> static T &at(void *p, int off) { return *(T *)((u8 *)p + off)
 struct State {
     int ready, stars, keys, chars = 8, sw, start = 3, minigames;
     int moverando, capsanity, silversanity, cannonsanity, minigamekeys, switchrando, swdone, keydone;
-    int moves[4], caps[3], cannons, silver[COURSES], gate[4] = {12, 30, 50, 80}, checked[COURSES];
+    int moves[4], caps[3], cannons, silver[COURSES], shuffle, entr[52], gate[4] = {12, 30, 50, 80}, checked[COURSES];
 } st, in;
 static struct { const char *name; int *base; int n; } VARS[] = {
 #define V1(x) {#x, (int *)&in.x, 1}
 #define VN(x) {#x, (int *)in.x, int(sizeof in.x / 4)}
     V1(stars), V1(keys), V1(chars), V1(sw), V1(start), V1(minigames), V1(moverando), V1(capsanity), V1(silversanity),
-    V1(cannonsanity), V1(minigamekeys), V1(switchrando), V1(swdone), V1(keydone), V1(cannons), VN(moves), VN(caps), VN(silver), VN(gate), VN(checked)};
+    V1(cannonsanity), V1(minigamekeys), V1(switchrando), V1(swdone), V1(keydone), V1(cannons), V1(shuffle), VN(entr), VN(moves), VN(caps), VN(silver), VN(gate), VN(checked)};
 
 // ---- connection ----
 static SOCKET sock = INVALID_SOCKET; static bool up; static int retry, port; static char rx[16384]; static int rxn;
@@ -165,6 +166,54 @@ static void __fastcall h_1up(void *b, int e) {
     o_1up(b, e);
 }
 
+static void oneup(void *m) {  // types 3, 5 and 7 are the placed ones; the rest are triggers, runaways or came out of a block
+    int x = at<int>(m, 0x378) >> 12, z = at<int>(m, 0x380) >> 12, t = at<int>(m, 0x384);
+    if (!active() || at<u16>(m, 0xc) != 276 || t != 3 && t != 5 && t != 7) return;
+    for (auto &k : ONEUPS) if (k.sub == *subl && abs(k.x - x) < 8 && abs(k.z - z) < 8) check(LOC_ONEUP + k.id);
+}
+static void(__fastcall *o_uptouch)(void *, int);
+static void __fastcall h_uptouch(void *m, int) { if (at<u32>(m, 0x134) && at<u32>(m, 0x130) & 0x400000) oneup(m); o_uptouch(m, 0); }  // same test as the game's
+static void(__fastcall *o_upegg)(void *, int, void *);
+static void __fastcall h_upegg(void *m, int, void *pl) { oneup(m); o_upegg(m, 0, pl); }
+
+// ---- entrances ----
+// Every way into a course or secret is a LoadLevel call with the target's first sublevel, which also remembers where to return to.
+// st.entr maps that sublevel to the one to load instead. Two entrances are not in the castle: 46 (in Big Boo's Haunt) and 33 (in Hazy Maze Cave).
+static s8 *nextSub; static u8 *nextEnt, *clockSet; static int cameSub, cameEnt, clockWant = -1; static bool viaBoo;
+static void (*o_goto)(int, u32, int, u32, s8);
+static void h_goto(int sub, u32 ent, int star, u32 mode, s8 ret) {
+    int c = course();
+    if (active() && st.shuffle && sub > 0 && sub < 52 && ent == 0 && (c == 29 && ret >= 0 || c == 4 && sub == 46 || c == 5 && sub == 33)) {
+        if (c == 29) { cameSub = *subl; cameEnt = u8(ret); }     // from Hazy Maze Cave you leave to wherever you entered the cave
+        viaBoo = c == 4; clockWant = -1;
+        int to = st.entr[sub];
+        if (to > 0 && to < 52 && to != sub) {
+            static int visits;
+            if (to == 27) { clockWant = visits++ & 1 ? 3 : 0; say(clockWant ? "The clock is stopped this visit" : "The clock runs slowly this visit (stopped next time)"); }
+            LOG("entrance %d leads to %d", sub, to); sub = to;
+        }
+    } else if (active() && c == 29 && ret >= 0) { cameSub = 0; viaBoo = false; clockWant = -1; }   // the slide's back door
+    o_goto(sub, ent, star, mode, ret);
+}
+static void (*o_leave)(int);
+static void h_leave(int how) {   // many levels have a fixed way out; send the player back to the entrance used instead
+    int from = *subl, c = course(); o_leave(how);
+    if (!active() || !st.shuffle || c < 0 || c == 29 || *nextSub < 0 || *nextSub > 51 || LEVEL_OF[*nextSub] == c) return;   // boss room -> its level
+    if (viaBoo && c != 4) { *nextSub = 12; *nextEnt = 4; viaBoo = false; }
+    else if (cameSub) { *nextSub = s8(cameSub); *nextEnt = u8(cameEnt); }
+    LOG("left %d to %d, entrance %d", from, *nextSub, *nextEnt);
+}
+// The star select only offers collected stars and the first missing one. Offer all seven, so no check depends on another.
+static int(__fastcall *o_starsel)(void *, int);
+static int __fastcall h_starsel(void *p, int) {
+    int r = o_starsel(p, 0), c = *nextSub >= 0 && *nextSub < 52 ? LEVEL_OF[*nextSub] : -1;
+    if (active() && c >= 0 && c < 15) {
+        at<u8>(p, 0x114) = 7; at<u8>(p, 0x131) = 0x7f;
+        for (int i = 0; i < 7; ++i) at<u8>(p, 0x11a + i) = u8(23 + 35 * i);
+    }
+    return r;
+}
+
 // ---- hats ----
 static bool hatLocked(int who) {
     int c = course(); return active() && st.capsanity && who >= 0 && who < 3 && c >= 0 && who != save->character && !(st.caps[who] >> c & 1);
@@ -176,9 +225,8 @@ static void(__fastcall *o_captouch)(void *, int);
 static void __fastcall h_captouch(void *c, int) { if (!hatLocked(at<int>(c, 0x3f4))) o_captouch(c, 0); }
 static void(__fastcall *o_capegg)(void *, int, void *);
 static void __fastcall h_capegg(void *c, int, void *pl) { if (!hatLocked(at<int>(c, 0x3f4))) o_capegg(c, 0, pl); }
-
 // ---- per frame ----
-static const int gateStride = 6; static Gate *gates; static void selftest(void *); static bool linkKill; static int lastSub = -1, lastCh = -1, peakSilver;
+static const int gateStride = 6; static Gate *gates; static void selftest(void *); static bool linkKill; static u8 *capRequest; static int lastSub = -1, lastCh = -1, peakSilver;
 static void reconcile() {
     Save &s = *save;
     // Skip the castle-entry prologue: intro seen, front-door key held and used.
@@ -207,14 +255,20 @@ static void reconcile() {
     }
     for (int i = 0; i < 3; ++i) ((u8 *)gates)[gateStride * i] = u8(st.gate[i] == 80 ? 79 : st.gate[i]);   // 80 marks the last door
 }
+#ifdef AP_SELFTEST
+static void warptest();
+#endif
 static void frame(void *) {
     net();
+#ifdef AP_SELFTEST
+    if (getenv("AP_WARP")) warptest();
+#endif
     if (!active()) return;
     int sub = *subl, c = course(); void *pl = players[0];
     if (sub < 1 || !pl) return;
     reconcile();
 #ifdef AP_SELFTEST
-    selftest(pl);
+    if (!getenv("AP_WARP")) selftest(pl);
 #endif
     int n = stageStars[0]; if (sub != lastSub || !n) peakSilver = 0;
     if (st.silversanity && c >= 0) while (peakSilver < n && peakSilver < 5) check(LOC_SILVER + c * 8 + peakSilver++);
@@ -234,6 +288,10 @@ static void h_load(void *ovl, u32 ent, void *kc) {          // runs before: acto
         if (*subl == 31 && st.switchrando && !st.swdone && !sent[LOC_SWITCH]) save->flags1 &= 0x7fffffff;
         if (!(st.chars >> save->character & 1)) save->character = u8(st.chars >> st.start & 1 ? st.start : 3);
         reconcile();
+        if (*subl == 27 && clockWant >= 0) *clockSet = u8(clockWant);
+        if (*subl == 21 && *clockSet > 2) *clockSet = 2;     // the same byte is Wet-Dry World's water level
+        // The game only puts out hats of characters you have unlocked. Here the hat item decides, so ask for all of them.
+        for (int i = 0; i < 3; ++i) capRequest[i] |= 0x10;
     }
     o_load(ovl, ent, kc);
 }
@@ -242,6 +300,7 @@ static void h_load(void *ovl, u32 ent, void *kc) {          // runs before: acto
 static void selftest(void *pl) {
     static void *star; static int t, i;
     if (i > 14 && star) { int k = t % 30; BYTE vk = t / 30 % 2 ? VK_SPACE : 'X'; if (k == 0) keybd_event(vk, BYTE(MapVirtualKeyA(vk, 0)), 0, 0); if (k == 6) keybd_event(vk, BYTE(MapVirtualKeyA(vk, 0)), KEYEVENTF_KEYUP, 0); }
+    if (t == 190) { u8 *d = (u8 *)A->symbol(A, "_gCapIconDispatchFlags"); LOG("selftest: sublevel %d body %d hats out: M%d L%d W%d (request %x %x %x)", *subl, at<u32>(pl, 8) & 0xff, (d[0] & 3) != 0, (d[1] & 3) != 0, (d[2] & 3) != 0, capRequest[0], capRequest[1], capRequest[2]); }
     if (++t % 40 || t < 200) return;
     static struct { const char *n; void **s; } M[] = {{"sideflip", &S_side}, {"backflip", &S_back}, {"longjump", &S_long}, {"punch", &S_punch},
         {"pound", &S_pound}, {"dive", &S_dive}, {"sweep", &S_sweep}, {"slidekick", &S_slide}, {"wallslide", &S_wall}, {"tongue", &S_yoshi}};
@@ -253,6 +312,19 @@ static void selftest(void *pl) {
     change(pl, 0, S_walk); change(pl, 0, *M[i].s); void *r = at<void *>(pl, 0x370);
     LOG("selftest: %s -> %s", M[i].n, r == *M[i].s ? "done" : r == S_jump ? "plain jump" : r == S_fall ? "fall" : r == S_walk ? "ignored" : "other");
     change(pl, 0, S_walk); ++i;
+}
+#endif
+#ifdef AP_SELFTEST   // AP_WARP=6,8_x_7,7_p-2350,0,-4050_x: use an entrance (sublevel,return id), x = leave, p = stand there
+static void warptest() {
+    static int t, was = -9; static const char *p = getenv("AP_WARP"); void *pl = players[0]; int s = *subl, v[3] = {}; ++t;
+    if (s != was) { LOG("warptest: now in sublevel %d (entrance %d, clock %d, act %d)", s, *(u8 *)A->symbol(A, "_gCurrentEntranceId"), *clockSet, *starId); was = s; t = 0; }
+    int k = t % 30; BYTE vk = t / 30 % 2 ? VK_SPACE : 'X';       // keep confirming menus
+    if (k == 0) keybd_event(vk, BYTE(MapVirtualKeyA(vk, 0)), 0, 0); if (k == 6) keybd_event(vk, BYTE(MapVirtualKeyA(vk, 0)), KEYEVENTF_KEYUP, 0);
+    if (!pl || !active() || t < 200 || *nextSub >= 0 || !*p) return;
+    if (*p == 'p') { sscanf(p + 1, "%d,%d,%d", v, v + 1, v + 2); for (int i = 0; i < 3; ++i) (&at<int>(pl, 0x5c))[i] = v[i] * 4096; if (t < 400) return; }
+    else if (*p == 'x') ((void (*)(int))A->symbol(A, "?SetNextLevel@@YAXH@Z"))(1);
+    else { sscanf(p, "%d,%d", v, v + 1); LOG("warptest: entrance %d", v[0]); ((void (*)(int, u32, int, u32, s8))A->symbol(A, "?LoadLevel@@YAXHIHIC@Z"))(v[0], 0, -1, 0, s8(v[1])); }
+    t = 0; while (*p && *p != '_') ++p; if (*p) ++p;
 }
 #endif
 static void draw(const SM64DSDraw *d, void *) {
@@ -276,6 +348,7 @@ extern "C" __declspec(dllexport) int sm64ds_mod_main(const SM64DSModApi *a) {
     if (!port) { LOG("not started from the Archipelago launcher: playing the plain game"); return 0; }
     save = (Save *)sym("_data_0209caa0"); subl = (s8 *)sym("_gCurrentSublevel"); gameMode = (u8 *)sym("_gGameMode");
     lives = (s8 *)sym("_gNumLives"); players = (void **)sym("_gPlayers"); stageStars = (s8 *)sym("_gNumStageStars");
+    nextSub = (s8 *)sym("_gNextSublevel"); nextEnt = (u8 *)sym("_sNextEntranceId"); clockSet = (u8 *)sym("_data_0209f2c0");
     starId = (u8 *)sym("_gCurrentStarId"); killPlayer = (void (*)())sym("_KillPlayer");
     gates = (Gate *)sym("?data_ov100_02148390@@3PAUdaStarGateInfo@@A");
     struct { void **p; const char *n; } S[] = {
@@ -305,6 +378,12 @@ extern "C" __declspec(dllexport) int sm64ds_mod_main(const SM64DSModApi *a) {
     hook("?Render@daObjMarioCap_c@@UAEHXZ", (void *)h_caprender, &o_caprender);
     hook("?CheckTouch@daObjMarioCap_c@@QAEXXZ", (void *)h_captouch, &o_captouch);
     hook("?OnTurnIntoEgg@daObjMarioCap_c@@UAEXAAUdaPly_c@@@Z", (void *)h_capegg, &o_capegg);
+    hook("?CollectOnTouch@da1up_c@@QAEXXZ", (void *)h_uptouch, &o_uptouch);
+    hook("?OnTurnIntoEgg@da1up_c@@UAEXAAUdaPly_c@@@Z", (void *)h_upegg, &o_upegg);
+    hook("?LoadLevel@@YAXHIHIC@Z", (void *)h_goto, &o_goto);
+    hook("?SetNextLevel@@YAXH@Z", (void *)h_leave, &o_leave);
+    hook("?InitResources@dScStarSel_c@@UAEHXZ", (void *)h_starsel, &o_starsel);
+    capRequest = (u8 *)sym("_gCapIconRequestFlags");
     if (missing) { LOG("this game version is not supported by this Archipelago mod"); return 3; }
     WSADATA w; WSAStartup(0x202, &w);
     a->on_frame(a, frame, 0); a->on_level_load(a, level, 0); a->on_draw(a, draw, 0);

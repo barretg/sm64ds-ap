@@ -1,10 +1,12 @@
-from typing import Any
+import logging
+from collections.abc import Iterator
+from typing import Any, TextIO
 
 from BaseClasses import Item, ItemClassification as IC, Location, LocationProgressType, Region, Tutorial
 from worlds.AutoWorld import WebWorld, World
 from worlds.LauncherComponents import Component, Type, components, launch as launch_component
 
-from .data_tables import (BLOCKS, CANNONS, CASTLE_REGION, CHARACTERS, COIN_RULE, COURSES, HATS, MINIGAMES, MOVES, SILVER_COURSES, STARS)
+from .data_tables import (BLOCKS, CANNONS, CASTLE_REGION, CHARACTERS, COIN_RULE, COURSES, HATS, MINIGAMES, MOVES, ONEUPS, SILVER_COURSES, STARS)
 from .options import SM64DSOptions, option_groups
 from .rules import LETTERS, Logic
 from .settings import SM64DSSettings
@@ -12,7 +14,18 @@ from .settings import SM64DSSettings
 GAME = "Super Mario 64 DS"
 BASE = 6405000
 # Location offsets; these match the LOC_* constants in mod/src/ap.cpp.
-KEY, SWITCH, CANNON, RABBIT, SILVER, BLOCK = 300, 310, 320, 400, 500, 800
+KEY, SWITCH, CANNON, RABBIT, SILVER, BLOCK, ONEUP = 300, 310, 320, 400, 500, 800, 850
+
+
+# Entrances and areas, named by the sublevel an entrance normally loads -> course number (same pools as Super Mario 64's world)
+PAINTINGS = {6: 0, 7: 1, 8: 2, 10: 3, 12: 4, 13: 5, 14: 6, 16: 7, 18: 8, 19: 9, 21: 10, 22: 11, 24: 12, 25: 12, 27: 13, 28: 14}
+SECRETS = {29: 21, 30: 22, 31: 23, 32: 24, 33: 25, 34: 26, 35: 15, 37: 16, 42: 28, 43: 27, 44: 18, 46: 19, 48: 20}
+AREAS = {**PAINTINGS, **SECRETS}
+INSIDE = {33: 5, 46: 4, 37: 8}         # entrance -> course it is in (the Fire Sea hole opens after Dire, Dire Docks' first star)
+
+
+def entrance_name(sub: int) -> str:
+    return {24: "Tiny-Huge Island (Huge)", 25: "Tiny-Huge Island (Tiny)"}.get(sub) or COURSES[AREAS[sub]][1]
 
 
 def launch_client(*args: str) -> None:
@@ -49,8 +62,8 @@ ITEMS: dict[str, tuple[int, IC]] = {
     **{n: (300 + i, IC.filler) for i, n in enumerate(MINIGAMES)},
 }
 BOSS_KEYS = {  # key kind -> (course, name, rule)
-    0: (15, "BitDW: Bowser's Key", "M:PU,HI"), 1: (16, "BitFS: Bowser's Key", "M:PU,HI,CL,LG"), 2: (18, "Goomboss: Mario's Key", "Y:TG,HI"),
-    3: (19, "Big Boo: Luigi's Key", "*:HI,GP"), 4: (20, "Chilly: Wario's Key", "*:HI,AT"),
+    0: (15, "BitDW: Bowser's Key", "M:PU,HI"), 1: (16, "BitFS: Bowser's Key", "M:PU,HI,CL,LG"), 2: (18, "Goomboss: Mario's Key", "Y:TG,HI,LG | Y:TG,HI,FJ"),
+    3: (19, "Big Boo: Luigi's Key", "MLW:BR,HI,LG"), 4: (20, "Chilly: Wario's Key", "L:BF,LG,HT | *:HI,LJ,LG,HT"),
 }
 LOCATIONS: dict[str, int] = {
     **{star_location(c, n): c * 8 + b for c, l in STARS.items() for b, n, _ in l},
@@ -60,6 +73,7 @@ LOCATIONS: dict[str, int] = {
     **{f"Castle: {n} Rabbit": RABBIT + i for i, n in enumerate(MINIGAMES)},
     **{star_location(c, f"Silver Star {i + 1}"): SILVER + c * 8 + i for c in SILVER_COURSES for i in range(5)},
     **{star_location(c, n): BLOCK + i for i, (c, n, _) in enumerate(BLOCKS)},
+    **{star_location(c, n): ONEUP + i for i, (c, n, _) in enumerate(ONEUPS)},
 }
 
 
@@ -93,11 +107,60 @@ class SM64DSWorld(World):
             picks = [self.random.choice(("TJ", "BF", "SF")), "TG" if who == "Y" else "PU"]
             rest = [t for t in mine if t not in picks]
             self.random.shuffle(rest)
-            picks += rest[:o.starting_moves.value - 2]
+            picks = (picks + rest)[:o.starting_moves.value]
             self.start_moves = {f"{CHARACTERS[start]} {MOVES[t][1]}" for t in picks}
             for name in sorted(self.start_moves):
                 self.push(name)
+        self.logic = Logic(self)
+        self.entrances = {e: e for e in (*PAINTINGS, *SECRETS)}        # entrance -> destination, both as first sublevels
+        if o.area_rando:
+            open_checks = {d: self.count_open(c) for d, c in PAINTINGS.items()}
+            good = [d for d, n in open_checks.items() if n >= min(2, max(open_checks.values()))]
+            pools = {1: [PAINTINGS], 2: [PAINTINGS, SECRETS], 3: [{**PAINTINGS, **SECRETS}]}[o.area_rando.value]
+            while True:
+                for pool in pools:
+                    targets = list(pool)
+                    self.random.shuffle(targets)
+                    self.entrances.update(zip(pool, targets))
+                # The first course must have something to do with the starting moves.
+                first = self.random.choice(good)
+                i = next(e for e, d in self.entrances.items() if d == first)
+                self.entrances[i], self.entrances[6] = self.entrances[6], first
+                if self.all_connected():
+                    break
+        if not self.count_open(AREAS[self.entrances[6]]):
+            logging.warning(f"{self.player_name}: nothing is reachable at the start with these options, so 1-Up Mushroom Checks was turned on.")
+            o.one_up_mushrooms.value = 1
         self.plan_pool()
+
+    def all_connected(self) -> bool:
+        """Three entrances need another course first; none of them may end up (directly or in a circle) holding that course."""
+        seen: set[int] = set()
+        while new := {AREAS[d] for e, d in self.entrances.items() if INSIDE.get(e, 0) in seen or e not in INSIDE} - seen:
+            seen |= new
+        return seen == set(AREAS.values())
+
+    def count_open(self, course: int) -> int:
+        return sum(self.logic.test(self.multiworld.state, rule, c) for _, _, rule, c in self.checks() if c == course)
+
+    def checks(self) -> Iterator[tuple[str, str, str, int]]:
+        """Every location these options create: (name, region, rule, course)"""
+        o = self.options
+        for c, stars in STARS.items():
+            for bit, name, rule in stars:
+                yield star_location(c, name), CASTLE_REGION[bit] if c == 29 else COURSES[c][1], rule, c
+            if c < 15 and o.coin_stars:
+                yield star_location(c, "100 Coins"), COURSES[c][1], COIN_RULE, c
+        for c, name, rule in BOSS_KEYS.values():
+            yield name, COURSES[c][1], rule, c
+        yield "Switch: ? Switch", COURSES[23][1], "", 23
+        for on, table in ((o.buddy_checks, [(c, "Bob-omb Buddy", r) for c, r in CANNONS.items()]), (o.one_up_blocks, BLOCKS), (o.one_up_mushrooms, ONEUPS)):
+            for c, name, rule in table if on else ():
+                yield star_location(c, name), COURSES[c][1], rule, c
+        for c in SILVER_COURSES if o.silver_star_sanity else ():
+            rule = next(r for _, _, r in STARS[c] if "SILVER" in r).removesuffix("SILVER").removesuffix(" && ")
+            for i in range(5):
+                yield star_location(c, f"Silver Star {i + 1}"), COURSES[c][1], rule, c
 
     def push(self, name: str) -> None:
         self.multiworld.push_precollected(self.create_item(name))
@@ -117,8 +180,7 @@ class SM64DSWorld(World):
             pool += [f"Cannon Unlock ({COURSES[c][0]})" for c in CANNONS]
         if o.silver_star_sanity:
             pool += [f"Silver Star ({COURSES[c][0]})" for c in SILVER_COURSES for _ in range(5)]
-        count = sum(len(l) for l in STARS.values()) + len(BOSS_KEYS) + 1 + 15 * bool(o.coin_stars) + len(CANNONS) * bool(o.buddy_checks) \
-            + len(BLOCKS) * bool(o.one_up_blocks) + 5 * len(SILVER_COURSES) * bool(o.silver_star_sanity)
+        count = sum(1 for _ in self.checks())
         # The white door star is excluded, so one slot must be left for filler (rabbits bring their own keys).
         room = count - len(pool) - 1
         stars = min(o.amount_of_stars.value, room)
@@ -141,12 +203,12 @@ class SM64DSWorld(World):
         self.multiworld.itempool += [self.create_item(n) for n in self.pool] + [self.create_filler() for _ in range(self.filler)]
 
     def create_regions(self) -> None:
-        o, p, self.logic = self.options, self.player, Logic(self)
+        o, p = self.options, self.player
         castle_areas = ["Castle", "Basement", "Second Floor", "Third Floor"]
         self.multiworld.regions += [Region(n, p, self.multiworld) for n in castle_areas + [n for c, (_, n) in COURSES.items() if c != 29]]
         g = self.gates
         doors = {  # course -> (from, rule evaluated with castle rules)
-            0: ("Castle", ""), 1: ("Castle", "S1"), 2: ("Castle", "S3"), 3: ("Castle", "S3"), 4: ("Castle", "*:GP ; S15"), 21: ("Castle", "S1"),
+            0: ("Castle", ""), 1: ("Castle", "S1"), 2: ("Castle", "S3"), 3: ("Castle", "S3"), 4: ("Castle", "MLW:BR ; S15"), 21: ("Castle", "S1"),
             22: ("Castle", "*:HI ; S3"), 18: ("Castle", "S8"), 15: ("Castle", f"M ; S{g[0]}"), 23: ("Castle", "S14"),
             27: ("Castle", "ALL"), 28: ("Castle", "ALL"), 5: ("Basement", ""), 6: ("Basement", ""), 7: ("Basement", ""), 8: ("Basement", f"M ; S{g[1]}"),
             16: ("Basement", f"M ; S{g[1]} ; FD"), 24: ("Basement", "*:GP"), 25: (COURSES[5][1], "*:HI"), 19: (COURSES[4][1], "M:WK,LG | L:BF,LG"),
@@ -164,35 +226,18 @@ class SM64DSWorld(World):
                 rule_fn = lambda s, t=test: t(s) and s.has("Docks Sub Boarded", p)
             else:
                 rule_fn = test
-            e = self.region(src).connect(self.region(COURSES[c][1]), COURSES[c][1], rule_fn)
+            for sub in [k for k, v in AREAS.items() if v == c] or [0]:
+                area, name = (COURSES[AREAS[self.entrances[sub]]][1], entrance_name(sub)) if sub else (COURSES[c][1],) * 2
+                e = self.region(src).connect(self.region(area), f"{name} Entrance", rule_fn)
             if "ALL" in rule:
                 for r in ("Basement", "Second Floor"):
                     self.multiworld.register_indirect_condition(self.region(r), e)
 
-        for c, stars in STARS.items():
-            for bit, name, rule in stars:
-                if c == 29 and bit in self.dropped_toads:
-                    continue
-                region = CASTLE_REGION[bit] if c == 29 else COURSES[c][1]
-                loc = self.add(star_location(c, name), region, rule, c)
-                if c == 29 and bit == 6:
-                    loc.progress_type = LocationProgressType.EXCLUDED
-            if c < 15 and o.coin_stars:
-                self.add(star_location(c, "100 Coins"), COURSES[c][1], COIN_RULE, c)
-        for c, name, rule in BOSS_KEYS.values():
-            self.add(name, COURSES[c][1], rule, c)
-        self.add("Switch: ? Switch", COURSES[23][1], "*:GP", 23)
-        if o.buddy_checks:
-            for c, rule in CANNONS.items():
-                self.add(star_location(c, "Bob-omb Buddy"), COURSES[c][1], rule, c)
-        if o.one_up_blocks:
-            for c, name, rule in BLOCKS:
-                self.add(star_location(c, name), COURSES[c][1], rule, c)
-        if o.silver_star_sanity:
-            for c in SILVER_COURSES:
-                rule = next(r for _, _, r in STARS[c] if "SILVER" in r).replace(" ; SILVER", "")
-                for i in range(5):
-                    self.add(star_location(c, f"Silver Star {i + 1}"), COURSES[c][1], rule, c)
+        dropped = {star_location(29, n) for b, n, _ in STARS[29] if b in self.dropped_toads}
+        for name, region, rule, c in self.checks():
+            if name not in dropped:
+                self.add(name, region, rule, c)
+        self.multiworld.get_location(star_location(29, STARS[29][5][1]), p).progress_type = LocationProgressType.EXCLUDED
         if o.minigame_keys:
             for i, n in enumerate(MINIGAMES):
                 self.add(f"Castle: {n} Rabbit", "Basement", LETTERS[i % 4], 29).progress_type = LocationProgressType.EXCLUDED
@@ -219,5 +264,16 @@ class SM64DSWorld(World):
         r.locations.append(loc)
 
     def fill_slot_data(self) -> dict[str, Any]:
-        return {"version": 1, "gates": self.gates, "start": self.options.starting_character.value,
-                **self.options.as_dict("randomize_moves", "character_hats", "silver_star_sanity", "minigame_keys", "buddy_checks", "death_link")}
+        return {"version": 1, "gates": self.gates, "start": self.options.starting_character.value, "AreaRando": self.entrances,
+                **self.options.as_dict("randomize_moves", "character_hats", "silver_star_sanity", "minigame_keys", "buddy_checks", "area_rando", "death_link")}
+
+    def write_spoiler_header(self, spoiler_handle: TextIO) -> None:
+        if self.options.area_rando:
+            spoiler_handle.write("\nEntrances:\n" + "".join(f"    {entrance_name(e)} -> {entrance_name(d)}\n" for e, d in self.entrances.items()))
+
+    def extend_hint_information(self, hint_data: dict[int, dict[int, str]]) -> None:
+        if self.options.area_rando:
+            ways: dict[int, str] = {}
+            for e, d in self.entrances.items():
+                ways[AREAS[d]] = f"{ways[AREAS[d]]} or {entrance_name(e)}" if AREAS[d] in ways else entrance_name(e)
+            hint_data[self.player] = {l.address: w for c, w in ways.items() for l in self.region(COURSES[c][1]).locations if l.address}
