@@ -58,7 +58,7 @@ static vector<int> near(V p, float r, float dy) {               // nodes near a 
 }
 static const float GRD[] = {.9f, .8f, .75f, .8f}, VF[] = {1, 1, .82f, .9f};
 enum Kind { WALK, J1, J2, J3, BFL, SFL, LNG, WATER, KINDS };
-static const int NEED[] = {0, 0, 0, TJ, BF, SF, LJ, 0};
+static const int NEED[] = {0, 0, TJ, TJ, BF, SF, LJ, 0};       // the mod locks the double jump (J2) together with the triple jump
 // One flight. Adds an edge per landing, and marks goals touched on the way.
 static void fly(int ch, V p, float dir, int kind, bool run, bool flut, int wk, vector<Edge> &out, vector<Edge> &goals) {
     float f = GRD[ch], top = 40*f, v, s; bool rise34 = true, spin = false;

@@ -16,14 +16,15 @@ class StartingCharacter(Choice):
 
 class MoveRandomizer(DefaultOnToggle):
     """Every character's moves are separate items: Mario Long Jump, Yoshi Long Jump, Yoshi Tongue...
-    A locked flip or long jump becomes a normal jump; a locked attack does nothing."""
+    A locked flip or long jump becomes a normal jump; a locked attack does nothing.
+    Triple Jump also unlocks the double jump."""
     display_name = "Randomize Moves"
 
 
 class StartingMoves(Range):
     """How many moves your starting character begins with when moves are randomized.
     The first is always a high jump (triple jump, backflip or side flip), the second a way to grab or eat.
-    0 means no moves at all: just walking, swimming and the basic jump (including the double jump).
+    0 means no moves at all: just walking, swimming and the basic jump. The double jump comes with the Triple Jump.
     If that leaves fewer than two checks in your first course, 1-Up Mushroom checks are switched on for you."""
     display_name = "Starting Moves"
     range_start = 0

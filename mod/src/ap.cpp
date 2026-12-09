@@ -116,7 +116,7 @@ static int __fastcall h_change(void *pl, int, void *s) {
     else if (s == S_punch && !can(pl, PUNCH) || (s == S_sweep || s == S_slide) && !can(pl, KICK) || s == S_pound && !can(pl, POUND)) return 0;
     else if (s == S_dive && cur != S_wind && cur != S_fly && !can(pl, DIVE)) return 0;   // those two land in the dive slide
     else if (s == S_yoshi && cur != S_yoshi && cur != S_swallow && !at<void *>(pl, 0x360) && !can(pl, TONGUE)) return 0;
-    if (s == S_jump && at<u8>(pl, 0x6e1) == 1 && !can(pl, TRIPLE)) at<u16>(pl, 0x6a8) = 0;  // combo timer: next stage would be 2
+    if (s == S_jump && !can(pl, TRIPLE)) at<u16>(pl, 0x6a8) = 0;    // combo timer: without it every jump is a first one, so no double jump either
     return o_change(pl, 0, s);
 }
 static int(__fastcall *o_ledge)(void *, int); static int __fastcall h_ledge(void *p, int) { return can(p, LEDGE) ? o_ledge(p, 0) : 0; }
@@ -319,6 +319,10 @@ static void selftest(void *pl) {
         else if (i % 3 == 0) { void *q = at<void *>(pl, 0x370); LOG("selftest: sublevel %d state %s", *subl, q == S_walk ? "walk" : q == S_jump || q == S_fall ? "jump/fall" : q == S_punch ? "punch" : q == A->symbol(A, "_data_ov002_0211022c") ? "NO CONTROL" : q == A->symbol(A, "__ZN7daPly_c7ST_WAITE") ? "idle" : "other"); }; return; }
     auto change = (int(__fastcall *)(void *, int, void *))A->symbol(A, "?ChangeState@daPly_c@@QAEHAAUState@1@@Z");
     change(pl, 0, S_walk); change(pl, 0, *M[i].s); void *r = at<void *>(pl, 0x370);
+    if (!i) for (int from = 0; from < 2; ++from) {      // jump again right after landing a first, then a second jump
+        change(pl, 0, S_walk); at<u8>(pl, 0x6e1) = u8(from); at<u16>(pl, 0x6a8) = 8; at<int>(pl, 0x98) = 40 << 12; change(pl, 0, S_jump);
+        LOG("selftest: combo jump %d -> stage %d", from + 2, at<u8>(pl, 0x6e1));
+    }
     LOG("selftest: %s -> %s", M[i].n, r == *M[i].s ? "done" : r == S_jump ? "plain jump" : r == S_fall ? "fall" : r == S_walk ? "ignored" : "other");
     change(pl, 0, S_walk); ++i;
 }

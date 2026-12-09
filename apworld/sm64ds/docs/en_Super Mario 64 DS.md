@@ -14,6 +14,7 @@ Yes, with `area_rando`, which has the same choices as Super Mario 64: main cours
 ## Good to know
 - The star counter shows stars you have **received**. The star list on the pause screen shows what you have **collected**.
 - Receiving a character unlocks them at once: switch in the Rec Room or on the star select screen.
+- With randomized moves, the double jump is locked until that character has the Triple Jump.
 - Only Mario can open the big star doors.
 - A hat you have not received is invisible and cannot be picked up. Your own lost hat always can.
 - With Silver Star Sanity, "Silver Star 3" means collecting three silver stars in one visit.

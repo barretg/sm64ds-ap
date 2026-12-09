@@ -21,7 +21,7 @@ KEY, SWITCH, CANNON, RABBIT, SILVER, BLOCK, ONEUP = 300, 310, 320, 400, 500, 800
 PAINTINGS = {6: 0, 7: 1, 8: 2, 10: 3, 12: 4, 13: 5, 14: 6, 16: 7, 18: 8, 19: 9, 21: 10, 22: 11, 24: 12, 25: 12, 27: 13, 28: 14}
 SECRETS = {29: 21, 30: 22, 31: 23, 32: 24, 33: 25, 34: 26, 35: 15, 37: 16, 42: 28, 43: 27, 44: 18, 46: 19, 48: 20}
 AREAS = {**PAINTINGS, **SECRETS}
-THI_PIPES = "ML:TJ | ML:LG | L:BF | Y:FJ | Y:TJ,LJ"
+THI_PIPES = "ML:TJ | L:BF | M:BF,LG | Y:TJ,LJ | Y:TJ,FJ | Y:LG,FJ"
 INSIDE = {33: 5, 46: 4, 37: 8}         # entrance -> course it is in (the Fire Sea hole opens after Dire, Dire Docks' first star)
 
 
@@ -63,8 +63,8 @@ ITEMS: dict[str, tuple[int, IC]] = {
     **{n: (300 + i, IC.filler) for i, n in enumerate(MINIGAMES)},
 }
 BOSS_KEYS = {  # key kind -> (course, name, rule)
-    0: (15, "BitDW: Bowser's Key", "M:PU,HI"), 1: (16, "BitFS: Bowser's Key", "M:PU,HI,CL,LG"), 2: (18, "Goomboss: Mario's Key", "Y:TG,HI,LG | Y:TG,HI,FJ"),
-    3: (19, "Big Boo: Luigi's Key", "MLW:BR,HI,LG"), 4: (20, "Chilly: Wario's Key", "L:BF,LG,HT | *:HI,LJ,LG,HT"),
+    0: (15, "BitDW: Bowser's Key", "M:PU,TJ | M:PU,HI,LJ"), 1: (16, "BitFS: Bowser's Key", "M:PU,TJ,CL,LG | M:PU,HI,LJ,CL,LG"), 2: (18, "Goomboss: Mario's Key", "Y:TG,HI,LG | Y:TG,TJ,FJ"),
+    3: (19, "Big Boo: Luigi's Key", "MLW:BR,TJ,LG | MLW:BR,HI,LJ,LG"), 4: (20, "Chilly: Wario's Key", "L:BF,LG,HT | *:HI,LJ,LG,HT"),
 }
 LOCATIONS: dict[str, int] = {
     **{star_location(c, n): c * 8 + b for c, l in STARS.items() for b, n, _ in l},
@@ -219,7 +219,7 @@ class SM64DSWorld(World):
             0: ("Castle", ""), 1: ("Castle", "S1"), 2: ("Castle", "S3"), 3: ("Castle", "S3"), 4: ("Castle", "MLW:BR ; S15"), 21: ("Castle", "S1"),
             22: ("Castle", "*:HI ; S3"), 18: ("Castle", "S8"), 15: ("Castle", f"M ; S{g[0]}"), 23: ("Castle", "S14"),
             27: ("Castle", "ALL"), 28: ("Castle", "ALL"), 5: ("Basement", ""), 6: ("Basement", ""), 7: ("Basement", ""), 8: ("Basement", f"M ; S{g[1]}"),
-            16: ("Basement", f"M ; S{g[1]} ; FD"), 24: ("Basement", "*:GP"), 25: (COURSES[5][1], "Y | M:BF | M:SF | M:LJ,LG | L:BF | L:LG | W:TJ"), 19: (COURSES[4][1], "M:WK,LG | L:BF,LG"),
+            16: ("Basement", f"M ; S{g[1]} ; FD"), 24: ("Basement", "*:GP"), 25: (COURSES[5][1], "WY:TJ | M:BF | M:SF | M:LJ,LG | L:BF | L:LG"), 19: (COURSES[4][1], "M:WK,LG | L:BF,LG"),
             9: ("Second Floor", ""), 10: ("Second Floor", ""), 11: ("Second Floor", ""), 12: ("Second Floor", ""), 20: ("Second Floor", "L ; SW"),
             13: ("Third Floor", "*:HI"), 14: ("Third Floor", "*:HI"), 26: ("Third Floor", "*:HI"), 17: ("Third Floor", f"M ; S{g[3]}"),
         }
@@ -255,7 +255,7 @@ class SM64DSWorld(World):
                 self.add(f"Castle: {n} Rabbit", "Basement", LETTERS[i % 4], 29).progress_type = LocationProgressType.EXCLUDED
         self.event("Docks Sub Boarded", COURSES[8][1], STARS[8][0][2], 8)
         self.event("Fire Sea Beaten", COURSES[16][1], BOSS_KEYS[1][2], 16)
-        self.event("Victory", COURSES[17][1], "M:PU,HI,CL,LG", 17)
+        self.event("Victory", COURSES[17][1], "M:PU,TJ,CL,LG | M:PU,HI,LJ,CL,LG", 17)
         self.multiworld.completion_condition[p] = lambda s: s.has("Victory", p)
 
     def region(self, name: str) -> Region:

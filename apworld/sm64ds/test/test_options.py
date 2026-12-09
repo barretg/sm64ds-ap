@@ -60,3 +60,14 @@ class TestNoMovesShuffled(SM64DSTestBase):
         self.assertEqual(set(self.world.entrances), set(self.world.entrances.values()))
         self.assertTrue(self.world.all_connected())
         self.assertGreaterEqual(len(self.multiworld.get_reachable_locations(self.multiworld.state, self.player)), 2)
+
+
+class TestDoubleJumpLocked(SM64DSTestBase):
+    """Without the Triple Jump there is no double jump either."""
+    options = {"starting_character": "wario", "starting_moves": 0, "buddy_checks": True}
+
+    def test_wario_needs_a_move_in_fortress(self) -> None:
+        self.collect_by_name("Power Star")
+        self.assertFalse(self.can_reach_location("WF: Bob-omb Buddy"))
+        self.collect(self.world.create_item("Wario Triple Jump"))
+        self.assertTrue(self.can_reach_location("WF: Bob-omb Buddy"))
