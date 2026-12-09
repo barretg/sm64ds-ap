@@ -24,7 +24,7 @@ class StartingMoves(Range):
     """How many moves your starting character begins with when moves are randomized.
     The first is always a high jump (triple jump, backflip or side flip), the second a way to grab or eat.
     0 means no moves at all: just walking, swimming and the basic jump (including the double jump).
-    If that leaves nothing to find in your first course, 1-Up Mushroom checks are switched on for you."""
+    If that leaves fewer than two checks in your first course, 1-Up Mushroom checks are switched on for you."""
     display_name = "Starting Moves"
     range_start = 0
     range_end = 8

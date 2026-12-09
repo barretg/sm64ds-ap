@@ -21,6 +21,7 @@ KEY, SWITCH, CANNON, RABBIT, SILVER, BLOCK, ONEUP = 300, 310, 320, 400, 500, 800
 PAINTINGS = {6: 0, 7: 1, 8: 2, 10: 3, 12: 4, 13: 5, 14: 6, 16: 7, 18: 8, 19: 9, 21: 10, 22: 11, 24: 12, 25: 12, 27: 13, 28: 14}
 SECRETS = {29: 21, 30: 22, 31: 23, 32: 24, 33: 25, 34: 26, 35: 15, 37: 16, 42: 28, 43: 27, 44: 18, 46: 19, 48: 20}
 AREAS = {**PAINTINGS, **SECRETS}
+THI_PIPES = "ML:TJ | ML:LG | L:BF | Y:FJ | Y:TJ,LJ"
 INSIDE = {33: 5, 46: 4, 37: 8}         # entrance -> course it is in (the Fire Sea hole opens after Dire, Dire Docks' first star)
 
 
@@ -114,23 +115,30 @@ class SM64DSWorld(World):
         self.logic = Logic(self)
         self.entrances = {e: e for e in (*PAINTINGS, *SECRETS)}        # entrance -> destination, both as first sublevels
         if o.area_rando:
-            open_checks = {d: self.count_open(c) for d, c in PAINTINGS.items()}
-            good = [d for d, n in open_checks.items() if n >= min(2, max(open_checks.values()))]
+            open_checks = {d: self.count_open(c) for d, c in PAINTINGS.items() if c != 12}
+            good = [d for d, n in open_checks.items() if n >= min(3, sorted(open_checks.values())[-4])]
             pools = {1: [PAINTINGS], 2: [PAINTINGS, SECRETS], 3: [{**PAINTINGS, **SECRETS}]}[o.area_rando.value]
             while True:
                 for pool in pools:
                     targets = list(pool)
                     self.random.shuffle(targets)
                     self.entrances.update(zip(pool, targets))
-                # The first course must have something to do with the starting moves.
-                first = self.random.choice(good)
-                i = next(e for e, d in self.entrances.items() if d == first)
-                self.entrances[i], self.entrances[6] = self.entrances[6], first
+                # The first two entrances must lead to courses with something to do with the starting moves.
+                for e, d in zip((6, 7), self.random.sample(good, min(2, len(good)))):
+                    i = next(k for k, v in self.entrances.items() if v == d)
+                    self.entrances[i], self.entrances[e] = self.entrances[e], d
                 if self.all_connected():
                     break
-        if not self.count_open(AREAS[self.entrances[6]]):
-            logging.warning(f"{self.player_name}: nothing is reachable at the start with these options, so 1-Up Mushroom Checks was turned on.")
+        first = AREAS[self.entrances[6]]
+        if self.count_open(first) < 2 and not o.one_up_mushrooms:
+            logging.warning(f"{self.player_name}: almost nothing is reachable at the start with these options, so 1-Up Mushroom Checks was turned on.")
             o.one_up_mushrooms.value = 1
+        if o.randomize_moves and o.starting_moves < 2:
+            # A cramped start: put a star for the one-star doors within reach, and a high jump if there is room.
+            early = self.multiworld.local_early_items[self.player]
+            early["Power Star"] = 1
+            if not self.start_moves and self.count_open(first) > 2:
+                early[f"{CHARACTERS[start]} {MOVES[self.random.choice(('TJ', 'BF', 'SF'))][1]}"] = 1
         self.plan_pool()
 
     def all_connected(self) -> bool:
@@ -211,7 +219,7 @@ class SM64DSWorld(World):
             0: ("Castle", ""), 1: ("Castle", "S1"), 2: ("Castle", "S3"), 3: ("Castle", "S3"), 4: ("Castle", "MLW:BR ; S15"), 21: ("Castle", "S1"),
             22: ("Castle", "*:HI ; S3"), 18: ("Castle", "S8"), 15: ("Castle", f"M ; S{g[0]}"), 23: ("Castle", "S14"),
             27: ("Castle", "ALL"), 28: ("Castle", "ALL"), 5: ("Basement", ""), 6: ("Basement", ""), 7: ("Basement", ""), 8: ("Basement", f"M ; S{g[1]}"),
-            16: ("Basement", f"M ; S{g[1]} ; FD"), 24: ("Basement", "*:GP"), 25: (COURSES[5][1], "*:HI"), 19: (COURSES[4][1], "M:WK,LG | L:BF,LG"),
+            16: ("Basement", f"M ; S{g[1]} ; FD"), 24: ("Basement", "*:GP"), 25: (COURSES[5][1], "Y | M:BF | M:SF | M:LJ,LG | L:BF | L:LG | W:TJ"), 19: (COURSES[4][1], "M:WK,LG | L:BF,LG"),
             9: ("Second Floor", ""), 10: ("Second Floor", ""), 11: ("Second Floor", ""), 12: ("Second Floor", ""), 20: ("Second Floor", "L ; SW"),
             13: ("Third Floor", "*:HI"), 14: ("Third Floor", "*:HI"), 26: ("Third Floor", "*:HI"), 17: ("Third Floor", f"M ; S{g[3]}"),
         }
@@ -226,8 +234,12 @@ class SM64DSWorld(World):
                 rule_fn = lambda s, t=test: t(s) and s.has("Docks Sub Boarded", p)
             else:
                 rule_fn = test
+            door = rule_fn
             for sub in [k for k, v in AREAS.items() if v == c] or [0]:
+                rule_fn = door
                 area, name = (COURSES[AREAS[self.entrances[sub]]][1], entrance_name(sub)) if sub else (COURSES[c][1],) * 2
+                if self.entrances.get(sub) == 24:      # the pipes out of the huge island need moves; out of the tiny one they do not
+                    rule_fn = lambda s, t=rule_fn: t(s) and self.logic.test(s, THI_PIPES, 12)
                 e = self.region(src).connect(self.region(area), f"{name} Entrance", rule_fn)
             if "ALL" in rule:
                 for r in ("Basement", "Second Floor"):
