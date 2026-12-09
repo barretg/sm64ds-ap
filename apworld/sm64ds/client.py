@@ -254,11 +254,13 @@ class SM64DSContext(CommonContext):
         self.tell(f"M {data.get('cause') or data.get('source', 'Someone') + ' died'}")
 
     def make_gui(self):
+        # kvui must come before any kivy import: it sets kivy's data path in frozen builds.
+        from kvui import GameManager
+
         from kivy.metrics import dp
         from kivymd.uix.boxlayout import MDBoxLayout
         from kivymd.uix.button import MDButton, MDButtonText
         from kivymd.uix.label import MDLabel
-        from kvui import GameManager
         ctx = self
 
         class SM64DSManager(GameManager):

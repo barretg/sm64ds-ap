@@ -36,7 +36,7 @@ class CharacterHats(Choice):
 
     Vanilla - hats are always there.
     Global - one item per hat; it then appears in every course that has it.
-    Per Level - one item per hat per course (51 items)."""
+    Per Level - one item per hat per course (54 items)."""
     display_name = "Character Hats"
     option_vanilla = 0
     option_global = 1

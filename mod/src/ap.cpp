@@ -214,6 +214,13 @@ static int __fastcall h_starsel(void *p, int) {
     return r;
 }
 
+// The port's own character row on the star select always ends its list with Yoshi, whatever the save says.
+static int *stripIds, *stripCount;
+static void (*o_strip)(int);
+static void h_strip(int page) {
+    if (active() && !(st.chars & 8) && *stripCount > 1 && stripIds[*stripCount - 1] == 3) --*stripCount;
+    o_strip(page);
+}
 // ---- hats ----
 static bool hatLocked(int who) {
     int c = course(); return active() && st.capsanity && who >= 0 && who < 3 && c >= 0 && who != save->character && !(st.caps[who] >> c & 1);
@@ -226,7 +233,7 @@ static void __fastcall h_captouch(void *c, int) { if (!hatLocked(at<int>(c, 0x3f
 static void(__fastcall *o_capegg)(void *, int, void *);
 static void __fastcall h_capegg(void *c, int, void *pl) { if (!hatLocked(at<int>(c, 0x3f4))) o_capegg(c, 0, pl); }
 // ---- per frame ----
-static const int gateStride = 6; static Gate *gates; static void selftest(void *); static bool linkKill; static u8 *capRequest; static int lastSub = -1, lastCh = -1, peakSilver;
+static const int gateStride = 6; static Gate *gates; static void selftest(void *); static bool linkKill; static u8 *capRequest, *body; static int lastSub = -1, lastCh = -1, peakSilver;
 static void reconcile() {
     Save &s = *save;
     // Skip the castle-entry prologue: intro seen, front-door key held and used.
@@ -286,7 +293,9 @@ static void (*o_load)(void *, u32, void *);
 static void h_load(void *ovl, u32 ent, void *kc) {          // runs before: actors read these bits as they spawn
     if (active()) {
         if (*subl == 31 && st.switchrando && !st.swdone && !sent[LOC_SWITCH]) save->flags1 &= 0x7fffffff;
-        if (!(st.chars >> save->character & 1)) save->character = u8(st.chars >> st.start & 1 ? st.start : 3);
+        // body: who the player spawns as. It differs from the save's character when wearing a hat, which Yoshi never is.
+        if (!(st.chars >> save->character & 1)) body[0] = save->character = u8(st.chars >> st.start & 1 ? st.start : 3);
+        if (body[0] == 3 && !(st.chars & 8)) body[0] = save->character;
         reconcile();
         if (*subl == 27 && clockWant >= 0) *clockSet = u8(clockWant);
         if (*subl == 21 && *clockSet > 2) *clockSet = 2;     // the same byte is Wet-Dry World's water level
@@ -383,7 +392,9 @@ extern "C" __declspec(dllexport) int sm64ds_mod_main(const SM64DSModApi *a) {
     hook("?LoadLevel@@YAXHIHIC@Z", (void *)h_goto, &o_goto);
     hook("?SetNextLevel@@YAXH@Z", (void *)h_leave, &o_leave);
     hook("?InitResources@dScStarSel_c@@UAEHXZ", (void *)h_starsel, &o_starsel);
-    capRequest = (u8 *)sym("_gCapIconRequestFlags");
+    capRequest = (u8 *)sym("_gCapIconRequestFlags"); body = (u8 *)sym("_data_02092128");
+    stripIds = (int *)sym("?g_rom@?A0x85c5d064@@3PAHA"); stripCount = (int *)sym("?g_nrom@?A0x85c5d064@@3HA");
+    hook("?build_page@?A0x85c5d064@@YAXH@Z", (void *)h_strip, &o_strip);
     if (missing) { LOG("this game version is not supported by this Archipelago mod"); return 3; }
     WSADATA w; WSAStartup(0x202, &w);
     a->on_frame(a, frame, 0); a->on_level_load(a, level, 0); a->on_draw(a, draw, 0);
