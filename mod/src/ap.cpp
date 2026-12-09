@@ -17,7 +17,7 @@
 #include "blocks.h"
 #include "oneups.h"
 
-typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int8_t s8;
+typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int8_t s8; typedef int16_t s16;
 static const SM64DSModApi *A;
 #define LOG(...) A->log(A, __VA_ARGS__)
 
@@ -107,20 +107,51 @@ static bool can(void *pl, Move m) {
     int c = at<u32>(pl, 8) & 0xff;                 // param1: the character being played (hats included)
     return c > 3 || (st.moves[c] >> m & 1);
 }
-static void *S_walk, *S_jump, *S_fall, *S_side, *S_back, *S_long, *S_punch, *S_pound, *S_dive, *S_sweep, *S_slide, *S_wall, *S_hang, *S_yoshi, *S_swallow, *S_wind, *S_fly;
+static void *S_walk, *S_jump, *S_fall, *S_side, *S_back, *S_long, *S_punch, *S_pound, *S_dive, *S_sweep, *S_slide, *S_wall, *S_hang, *S_yoshi, *S_swallow, *S_wind, *S_fly, *S_grate;
+static bool denied;     // a move was refused: undo what the game did to the player before asking for the state
 static int(__fastcall *o_change)(void *, int, void *);
 static int __fastcall h_change(void *pl, int, void *s) {
     void *cur = at<void *>(pl, 0x370);
     if (s == S_side && !can(pl, SIDEFLIP) || s == S_back && !can(pl, BACKFLIP) || s == S_long && !can(pl, LONGJUMP)) s = S_jump;
-    else if (s == S_wall && !can(pl, WALLKICK) || s == S_hang && !can(pl, LEDGE)) s = S_fall;
-    else if (s == S_punch && !can(pl, PUNCH) || (s == S_sweep || s == S_slide) && !can(pl, KICK) || s == S_pound && !can(pl, POUND)) return 0;
-    else if (s == S_dive && cur != S_wind && cur != S_fly && !can(pl, DIVE)) return 0;   // those two land in the dive slide
-    else if (s == S_yoshi && cur != S_yoshi && cur != S_swallow && !at<void *>(pl, 0x360) && !can(pl, TONGUE)) return 0;
+    else if (s == S_wall && !can(pl, WALLKICK)) { at<int>(pl, 0x98) = -0x12000; s = S_fall; }   // bounce off like the other characters
+    else if (s == S_hang && !can(pl, LEDGE)) s = S_fall;
+    else if (s == S_punch && !can(pl, PUNCH) || (s == S_sweep || s == S_slide) && !can(pl, KICK) || s == S_pound && !can(pl, POUND)
+        || s == S_dive && cur != S_wind && cur != S_fly && !can(pl, DIVE)            // those two land in the dive slide
+        || s == S_yoshi && cur != S_yoshi && cur != S_swallow && !at<void *>(pl, 0x360) && !can(pl, TONGUE)
+        || s == S_grate && !can(pl, CLIMB)) { denied = true; return 0; }
     if (s == S_jump && !can(pl, TRIPLE)) at<u16>(pl, 0x6a8) = 0;    // combo timer: without it every jump is a first one, so no double jump either
     return o_change(pl, 0, s);
 }
-static int(__fastcall *o_ledge)(void *, int); static int __fastcall h_ledge(void *p, int) { return can(p, LEDGE) ? o_ledge(p, 0) : 0; }
-static int(__fastcall *o_grate)(void *, int); static int __fastcall h_grate(void *p, int) { return can(p, CLIMB) ? o_grate(p, 0) : 0; }
+// The ledge search itself moves the player onto the ledge, so it must not run at all. (Its caller TryGrabLedge is inlined: hooking that does nothing.)
+static int(__fastcall *o_ledge)(void *, int, int, int);
+static int __fastcall h_ledge(void *p, int, int y, int behind) { return can(p, LEDGE) ? o_ledge(p, 0, y, behind) : 0; }
+// The ceiling check also does head bumps and hits blocks from below, so it must always run. A refused grate is a plain ceiling.
+static int(__fastcall *o_grate)(void *, int);
+static int __fastcall h_grate(void *p, int) {
+    int &y = at<int>(p, 0x60), was = y; denied = false;
+    int r = o_grate(p, 0); if (!denied) return r;
+    int gap = y + 0x78000 - was; y = was; denied = false;          // the game hung us 120 below the grate
+    if (gap < 0x8c000) { at<int>(p, 0xa8) = -0x1000; at<u8>(p, 0x6e9) |= 8; }
+    return 0;
+}
+// Attack buttons turn the player around (side flip, backflip) or speed them up (dive) before the state change.
+static int guarded(int(__fastcall *f)(void *, int), void *p) {
+    void *cur = at<void *>(p, 0x370); s16 face = at<s16>(p, 0x8e), dir = at<s16>(p, 0x94); int speed = at<int>(p, 0x98);
+    bool outer = denied; denied = false;
+    int r = f(p, 0);
+    if (denied && at<void *>(p, 0x370) == cur) { at<s16>(p, 0x8e) = face; at<s16>(p, 0x94) = dir; at<int>(p, 0x98) = speed; r = 0; }
+    denied |= outer; return r;
+}
+static int(__fastcall *o_attack)(void *, int); static int __fastcall h_attack(void *p, int) { return guarded(o_attack, p); }
+static int(__fastcall *o_aircancel)(void *, int); static int __fastcall h_aircancel(void *p, int) { return guarded(o_aircancel, p); }
+static int(__fastcall *o_flip)(void *, int); static int __fastcall h_flip(void *p, int) { guarded(o_flip, p); return 1; }   // always 1 in the game
+// Pounding pops the balloon first, so hide the button.
+static u8 *pads, *padSlot; static int(__fastcall *o_balloon)(void *, int);
+static int __fastcall h_balloon(void *p, int) {
+    u16 &pressed = *(u16 *)(pads + *padSlot * 24 + 6), was = pressed;
+    if (!can(p, POUND)) pressed &= ~0x400;
+    int r = o_balloon(p, 0); pressed = was; return r;
+}
 static int(__fastcall *o_climb)(void *, int, void *); static int __fastcall h_climb(void *p, int, void *c) { return can(p, CLIMB) ? o_climb(p, 0, c) : 0; }
 static void(__fastcall *o_flutter)(void *, int);
 static void __fastcall h_flutter(void *p, int) { if (!can(p, FLUTTER)) at<u8>(p, 0x6e5) = 0; o_flutter(p, 0); }   // mStateWork arms the flutter
@@ -368,12 +399,17 @@ extern "C" __declspec(dllexport) int sm64ds_mod_main(const SM64DSModApi *a) {
         {&S_walk, "0211013c"}, {&S_jump, "0211019c"}, {&S_fall, "021101b4"}, {&S_side, "021101e4"}, {&S_back, "0211052c"}, {&S_long, "0211055c"},
         {&S_punch, "02110574"}, {&S_pound, "021105a4"}, {&S_dive, "021105bc"}, {&S_sweep, "0211061c"}, {&S_slide, "02110634"},
         {&S_wall, "021103ac"}, {&S_hang, "0210ffec"}, {&S_yoshi, "02110034"}, {&S_swallow, "0211004c"}, {&S_wind, "02110274"},
-        {&S_fly, "02110214"}};
+        {&S_fly, "02110214"}, {&S_grate, "0211001c"}};
     for (auto &x : S) { char n[40]; snprintf(n, 40, "_data_ov002_%s", x.n); *x.p = sym(n); }
     if (missing) { LOG("this game version is not supported by this Archipelago mod"); return 2; }
     hook("?ChangeState@daPly_c@@QAEHAAUState@1@@Z", (void *)h_change, &o_change);
     hook("?LoadClsnAndObjects@dScStage_c@@SAXAAULVL_Overlay@@IAAUdBgW_Kc@@@Z", (void *)h_load, &o_load);
-    hook("?func_ov002_020d0580@daPly_c@@QAEHXZ", (void *)h_ledge, &o_ledge);
+    pads = (u8 *)sym("_data_0209f498"); padSlot = (u8 *)sym("_gActivePlayerSlot");
+    hook("?func_ov002_020d0178@daPly_c@@QAEHHH@Z", (void *)h_ledge, &o_ledge);
+    hook("?func_ov002_020dde74@daPly_c@@QAEHXZ", (void *)h_attack, &o_attack);
+    hook("?func_ov002_020e2664@daPly_c@@QAEHXZ", (void *)h_aircancel, &o_aircancel);
+    hook("?St_SideFlip_Main@daPly_c@@QAEHXZ", (void *)h_flip, &o_flip);
+    hook("?St_Balloon_Main@daPly_c@@QAEHXZ", (void *)h_balloon, &o_balloon);
     hook("?func_ov002_020cef84@daPly_c@@QAEHXZ", (void *)h_grate, &o_grate);
     hook("?StartClimb@daPly_c@@QAEHPAUdCc_c@@@Z", (void *)h_climb, &o_climb);
     hook("?func_ov002_020e1c20@daPly_c@@QAEXXZ", (void *)h_flutter, &o_flutter);
