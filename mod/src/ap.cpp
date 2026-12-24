@@ -61,8 +61,10 @@ static void tx(const char *f, ...) {
 }
 static void check(int loc) { if (loc >= 0 && loc < LOC_MAX && !sent[loc]) { sent[loc] = 1; tx("L %d", loc); LOG("check %d", loc); } }
 static bool active() { return st.ready && *gameMode == 0; }
+static void **scene; static bool inStage() { return *scene && at<u16>(*scene, 0xc) == 3; }   // the title and the menus keep the last sublevel and player
 
-static int wantKill, lastLives = -1; static void (*killPlayer)();
+static int wantKill, wantLives; static void (*killPlayer)(); static bool linkKill, won;
+static void died() { if (!linkKill) tx("DEATH"); linkKill = false; }
 static void line(char *s) {
     char n[32]; int i, v;
     if (sscanf(s, "V %31s %d %d", n, &i, &v) == 3) {
@@ -70,7 +72,7 @@ static void line(char *s) {
     } else if (!strcmp(s, "GO")) { in.ready = 1; st = in; }
     else if (s[0] == 'M' && s[1] == ' ') say(s + 2);
     else if (!strcmp(s, "KILL")) wantKill = 600;
-    else if (sscanf(s, "LIFE %d", &v) == 1) { int l = *lives + v; *lives = s8(l > 99 ? 99 : l); }
+    else if (sscanf(s, "LIFE %d", &v) == 1) wantLives += v;
 }
 static void net() {
     if (!port) return;
@@ -84,7 +86,11 @@ static void net() {
     if (!up) {
         fd_set w, e; FD_ZERO(&w); FD_ZERO(&e); FD_SET(sock, &w); FD_SET(sock, &e); timeval t = {0, 0};
         select(0, 0, &w, &e, &t);
-        if (FD_ISSET(sock, &w)) { up = true; rxn = 0; memset(sent, 0, sizeof sent); tx("HELLO 1"); LOG("client connected"); }
+        if (FD_ISSET(sock, &w)) {      // say everything again: the last client may not have heard it
+            up = true; rxn = 0; tx("HELLO 1"); LOG("client connected");
+            for (int i = 0; i < LOC_MAX; ++i) if (sent[i]) tx("L %d", i);
+            if (won) tx("GOAL");
+        }
         else if (FD_ISSET(sock, &e) || ++retry > 300) { closesocket(sock); sock = INVALID_SOCKET; retry = 60; }
         return;
     }
@@ -107,7 +113,7 @@ static bool can(void *pl, Move m) {
     int c = at<u32>(pl, 8) & 0xff;                 // param1: the character being played (hats included)
     return c > 3 || (st.moves[c] >> m & 1);
 }
-static void *S_walk, *S_jump, *S_fall, *S_side, *S_back, *S_long, *S_punch, *S_pound, *S_dive, *S_sweep, *S_slide, *S_wall, *S_hang, *S_yoshi, *S_swallow, *S_wind, *S_fly, *S_grate;
+static void *S_walk, *S_jump, *S_fall, *S_side, *S_back, *S_long, *S_punch, *S_pound, *S_dive, *S_sweep, *S_slide, *S_wall, *S_hang, *S_yoshi, *S_swallow, *S_wind, *S_fly, *S_grate, *S_talk, *S_wait;
 static bool denied;     // a move was refused: undo what the game did to the player before asking for the state
 static int(__fastcall *o_change)(void *, int, void *);
 static int __fastcall h_change(void *pl, int, void *s) {
@@ -176,7 +182,7 @@ static void __fastcall h_key(void *k, int e, void *pl) {
     if (active() && kind <= 4) check(LOC_KEY + kind);
 }
 static void(__fastcall *o_last)(void *, int, void *);
-static void __fastcall h_last(void *k, int e, void *pl) { if (active()) tx("GOAL"); o_last(k, e, pl); }
+static void __fastcall h_last(void *k, int e, void *pl) { if (active()) { won = true; tx("GOAL"); } o_last(k, e, pl); }
 static bool inLid;
 static int(*o_cannon)();
 static int h_cannon() {       // the lid asks "is it open?" (owned); the buddy asks "did we talk?" (checked)
@@ -210,13 +216,23 @@ static void __fastcall h_upegg(void *m, int, void *pl) { oneup(m); o_upegg(m, 0,
 // ---- entrances ----
 // Every way into a course or secret is a LoadLevel call with the target's first sublevel, which also remembers where to return to.
 // st.entr maps that sublevel to the one to load instead. Two entrances are not in the castle: 46 (in Big Boo's Haunt) and 33 (in Hazy Maze Cave).
-static s8 *nextSub; static u8 *nextEnt, *clockSet; static int cameSub, cameEnt, clockWant = -1; static bool viaBoo;
+static s8 *nextSub; static u8 *nextEnt, *clockSet; static int cameSub, cameEnt, clockWant = -1; static bool viaBoo; static s8 *retSub; static u8 *retEnt, *gameOver;
+static void wayBack(int c) {
+    if (viaBoo && c != 4) { *nextSub = 12; *nextEnt = 4; }
+    else if (cameSub) { *nextSub = s8(cameSub); *nextEnt = u8(cameEnt); }
+    LOG("left %d to %d, entrance %d", *subl, *nextSub, *nextEnt);
+}
+// The pause menu's Exit Course does not use SetNextLevel: the port looks up the normal way out and loads it.
+static bool exiting; static int(*o_exit)(); static int h_exit() { exiting = true; int r = o_exit(); exiting = false; return r; }
 static void (*o_goto)(int, u32, int, u32, s8);
 static void h_goto(int sub, u32 ent, int star, u32 mode, s8 ret) {
-    int c = course();
-    if (active() && st.shuffle && sub > 0 && sub < 52 && ent == 0 && (c == 29 && ret >= 0 || c == 4 && sub == 46 || c == 5 && sub == 33)) {
+    int c = course(); bool shuffled = active() && st.shuffle;
+    // Ways out: the menu, and falling or swimming out of a level into the castle grounds (entrances 6 to 10 there).
+    bool out = shuffled && c >= 0 && c != 29 && ret < 0 && (exiting || sub == 1 && ent >= 6 && ent <= 10);
+    if (shuffled && sub > 0 && sub < 52 && ent == 0 && (c == 29 && ret >= 0 || c == 4 && sub == 46 || c == 5 && sub == 33)) {
         if (c == 29) { cameSub = *subl; cameEnt = u8(ret); }     // from Hazy Maze Cave you leave to wherever you entered the cave
-        viaBoo = c == 4; clockWant = -1;
+        if (c != 5) viaBoo = c == 4;
+        clockWant = -1;
         int to = st.entr[sub];
         if (to > 0 && to < 52 && to != sub) {
             static int visits;
@@ -225,14 +241,14 @@ static void h_goto(int sub, u32 ent, int star, u32 mode, s8 ret) {
         }
     } else if (active() && c == 29 && ret >= 0) { cameSub = 0; viaBoo = false; clockWant = -1; }   // the slide's back door
     o_goto(sub, ent, star, mode, ret);
+    if (out) wayBack(c);
 }
 static void (*o_leave)(int);
 static void h_leave(int how) {   // many levels have a fixed way out; send the player back to the entrance used instead
-    int from = *subl, c = course(); o_leave(how);
+    int c = course(); bool pending = *nextSub >= 0; o_leave(how);
+    if (how == 2 && !pending && active()) died();
     if (!active() || !st.shuffle || c < 0 || c == 29 || *nextSub < 0 || *nextSub > 51 || LEVEL_OF[*nextSub] == c) return;   // boss room -> its level
-    if (viaBoo && c != 4) { *nextSub = 12; *nextEnt = 4; viaBoo = false; }
-    else if (cameSub) { *nextSub = s8(cameSub); *nextEnt = u8(cameEnt); }
-    LOG("left %d to %d, entrance %d", from, *nextSub, *nextEnt);
+    wayBack(c);
 }
 // The star select only offers collected stars and the first missing one. Offer all seven, so no check depends on another.
 static int(__fastcall *o_starsel)(void *, int);
@@ -264,7 +280,7 @@ static void __fastcall h_captouch(void *c, int) { if (!hatLocked(at<int>(c, 0x3f
 static void(__fastcall *o_capegg)(void *, int, void *);
 static void __fastcall h_capegg(void *c, int, void *pl) { if (!hatLocked(at<int>(c, 0x3f4))) o_capegg(c, 0, pl); }
 // ---- per frame ----
-static const int gateStride = 6; static Gate *gates; static void selftest(void *); static bool linkKill; static u8 *capRequest, *body; static int lastSub = -1, lastCh = -1, peakSilver;
+static const int gateStride = 6; static Gate *gates; static void selftest(void *); static u8 *capRequest, *body; static int lastSub = -1, lastCh = -1, peakSilver;
 static void reconcile() {
     Save &s = *save;
     // Skip the castle-entry prologue: intro seen, front-door key held and used.
@@ -298,31 +314,37 @@ static void warptest();
 #endif
 static void frame(void *) {
     net();
+    static bool over; if (*gameOver && !over && active()) died();       // losing the last life goes to the game over screen, not through SetNextLevel
+    over = *gameOver;
 #ifdef AP_SELFTEST
     if (getenv("AP_WARP")) warptest();
 #endif
     if (!active()) return;
     int sub = *subl, c = course(); void *pl = players[0];
-    if (sub < 1 || !pl) return;
+    if (sub < 1 || !pl || !inStage()) return;
     reconcile();
 #ifdef AP_SELFTEST
     if (!getenv("AP_WARP")) selftest(pl);
 #endif
     int n = stageStars[0]; if (sub != lastSub || !n) peakSilver = 0;
     if (st.silversanity && c >= 0) while (peakSilver < n && peakSilver < 5) check(LOC_SILVER + c * 8 + peakSilver++);
-    if (!(st.chars >> save->character & 1)) {      // started as, or switched to, someone not owned
+    void *state = at<void *>(pl, 0x370); bool idle = state == S_walk || state == S_wait;
+    if (!(st.chars >> save->character & 1) && state != S_talk) {      // (cutting off a conversation leaves its music on) started as, or switched to, someone not owned
         save->character = u8(st.chars >> st.start & 1 ? st.start : 3);
         LOG("character not owned; reloading as %d", save->character); A->level_load(A, sub, 0, *starId ? *starId : 1); return;
     }
-    if (*lives < lastLives && !linkKill) tx("DEATH");
-    if (*lives != lastLives) { linkKill = false; lastLives = *lives; }
-    if (wantKill && --wantKill && at<void *>(pl, 0x370) == S_walk) { wantKill = 0; linkKill = true; killPlayer(); }
+    if (wantLives && idle) { int l = *lives + wantLives; *lives = s8(l > 99 ? 99 : l); wantLives = 0; }     // loading a file resets them, so not before
+    if (wantKill && --wantKill && idle && *nextSub < 0) { wantKill = 0; linkKill = true; killPlayer(); }
     if (sub != lastSub || save->character != lastCh) { tx("AT %d %d", sub, save->character); lastSub = sub; lastCh = save->character; }
 }
 static void level(int, void *) { lastSub = -1; }          // runs after the objects exist
 static void (*o_load)(void *, u32, void *);
 static void h_load(void *ovl, u32 ent, void *kc) {          // runs before: actors read these bits as they spawn
+    // The game clears this per level, the port not after a game over. While it is set, A and B close no message and pausing is off.
+    if (*gameMode == 0) *gameOver = 0;
     if (active()) {
+        int c = course(); if (c == 4) viaBoo = false;
+        if (st.shuffle && cameSub && c >= 0 && c != 29 && *retSub < 0) { *retSub = s8(cameSub); *retEnt = u8(cameEnt); }    // back in Big Boo's Haunt: Exit Course needs it
         if (*subl == 31 && st.switchrando && !st.swdone && !sent[LOC_SWITCH]) save->flags1 &= 0x7fffffff;
         // body: who the player spawns as. It differs from the save's character when wearing a hat, which Yoshi never is.
         if (!(st.chars >> save->character & 1)) body[0] = save->character = u8(st.chars >> st.start & 1 ? st.start : 3);
@@ -358,14 +380,32 @@ static void selftest(void *pl) {
     change(pl, 0, S_walk); ++i;
 }
 #endif
-#ifdef AP_SELFTEST   // AP_WARP=6,8_x_7,7_p-2350,0,-4050_x: use an entrance (sublevel,return id), x = leave, p = stand there
+#ifdef AP_SELFTEST   // AP_WARP=6,8_x_7,7_p-2350,0,-4050_x: use an entrance (sublevel,return id), x = leave, p = stand there (4th number: facing),
+                     // m = the pause menu's Exit Course, e1,7 = walk out to an entrance, d = die, k = game over, q = quit to the title
 static void warptest() {
-    static int t, was = -9; static const char *p = getenv("AP_WARP"); void *pl = players[0]; int s = *subl, v[3] = {}; ++t;
+    static int lastScene = -1; int sc = *scene ? at<u16>(*scene, 0xc) : -2; if (sc != lastScene) LOG("warptest: scene %d, lives %d", sc, *lives); lastScene = sc;
+    static int t, was = -9; static const char *p = getenv("AP_WARP"); void *pl = players[0]; int s = *subl, v[3] = {}, face = -1; ++t;
     if (s != was) { LOG("warptest: now in sublevel %d (entrance %d, clock %d, act %d)", s, *(u8 *)A->symbol(A, "_gCurrentEntranceId"), *clockSet, *starId); was = s; t = 0; }
+    if (pl) {                                                    // conversations: log every change of state
+        static int seen = -1; auto g = [](const char *n) { return A->symbol(A, n); };
+        bool talk = at<void *>(pl, 0x370) == g("_data_ov002_0211046c"); u8 *cam = *(u8 **)g("_gCamera");
+        int now = !talk ? 0 : 1 | at<u8>(pl, 0x6e3) << 4 | *(u8 *)g("_data_0209d660") << 8 | *(u8 *)g("_data_0209d6bc") << 12 | *(u8 *)g("_data_0209d670") << 16 | (*(int *)(cam + 0x154) >> 15 & 1) << 20;
+        if (now != seen || talk && t % 100 == 0) { seen = now; LOG("warptest: talk %d step %d open %d page %d closing %d cam %x music %x sub %x id %d ctrl %d screens %x mask %x", talk, at<u8>(pl, 0x6e3), *(u8 *)g("_data_0209d660"), *(u8 *)g("_data_0209d6bc"),
+            *(u8 *)g("_data_0209d670"), cam ? *(int *)(cam + 0x154) : 0, *(int *)g("_gMusicVolume"), *(int *)g("_gSubVolume"), *(int *)g("_gSubSoundID"), save->ctrl, *(u8 *)g("?gGamePaused@@3EA") | *(u8 *)g("_data_0209f20c") << 4 | *(u8 *)g("?gVsExitScreenActive@@3EA") << 8 | *(u8 *)g("_data_0209f204") << 12, *(u32 *)g("_gNextActorUpdateMask")); }
+    }
     int k = t % 30; BYTE vk = t / 30 % 2 ? VK_SPACE : 'X';       // keep confirming menus
-    if (k == 0) keybd_event(vk, BYTE(MapVirtualKeyA(vk, 0)), 0, 0); if (k == 6) keybd_event(vk, BYTE(MapVirtualKeyA(vk, 0)), KEYEVENTF_KEYUP, 0);
-    if (!pl || !active() || t < 200 || *nextSub >= 0 || !*p) return;
-    if (*p == 'p') { sscanf(p + 1, "%d,%d,%d", v, v + 1, v + 2); for (int i = 0; i < 3; ++i) (&at<int>(pl, 0x5c))[i] = v[i] * 4096; if (t < 400) return; }
+    if (k == 0 && (!getenv("AP_CALM") || !inStage() || pl && at<void *>(pl, 0x370) == S_talk)) keybd_event(vk, BYTE(MapVirtualKeyA(vk, 0)), 0, 0);   // AP_CALM: only in menus and conversations
+    if (k == 6) keybd_event(vk, BYTE(MapVirtualKeyA(vk, 0)), KEYEVENTF_KEYUP, 0);
+    if (!*p && t > 400 && getenv("AP_EXIT")) TerminateProcess(GetCurrentProcess(), 0);      // script done: end the run early
+    if (!pl || !active() || !inStage() || t < 100 || *nextSub >= 0 || !*p) return;
+    if (*p == 'p') { sscanf(p + 1, "%d,%d,%d,%d", v, v + 1, v + 2, &face); if (face >= 0) at<s16>(pl, 0x8e) = s16(face); for (int i = 0; i < 3; ++i) (&at<int>(pl, 0x5c))[i] = v[i] * 4096; if (t < 200) return; }
+    else if (*p == 'd') { LOG("warptest: die with %d lives", *lives); killPlayer(); }
+    else if (*p == 'm') { LOG("warptest: Exit Course"); if (!(*(int (**)())A->symbol(A, "_port_exit_course_hook"))()) ((void (*)(int, u32, u32, u32))A->symbol(A, "_LoadLevelNoReturn"))(2, 0, -1, 0); }
+    else if (*p == 'e') { sscanf(p + 1, "%d,%d", v, v + 1); LOG("warptest: walk out to %d", v[0]); ((void (*)(int, u32, int, u32, s8))A->symbol(A, "?LoadLevel@@YAXHIHIC@Z"))(v[0], v[1], -1, 0, -1); }
+    else if (*p == 'k' || *p == 'q') {                           // k = lose the last life, q = quit to the title
+        LOG("warptest: %s", *p == 'k' ? "game over" : "quit");
+        if (*p == 'k') { *lives = 0; killPlayer(); } else ((void (*)(u32, u32, u16))A->symbol(A, "?StartSceneFade@dScene_c@@SAXIIG@Z"))(1, 0, 0);
+    }
     else if (*p == 'x') ((void (*)(int))A->symbol(A, "?SetNextLevel@@YAXH@Z"))(1);
     else { sscanf(p, "%d,%d", v, v + 1); LOG("warptest: entrance %d", v[0]); ((void (*)(int, u32, int, u32, s8))A->symbol(A, "?LoadLevel@@YAXHIHIC@Z"))(v[0], 0, -1, 0, s8(v[1])); }
     t = 0; while (*p && *p != '_') ++p; if (*p) ++p;
@@ -393,13 +433,15 @@ extern "C" __declspec(dllexport) int sm64ds_mod_main(const SM64DSModApi *a) {
     save = (Save *)sym("_data_0209caa0"); subl = (s8 *)sym("_gCurrentSublevel"); gameMode = (u8 *)sym("_gGameMode");
     lives = (s8 *)sym("_gNumLives"); players = (void **)sym("_gPlayers"); stageStars = (s8 *)sym("_gNumStageStars");
     nextSub = (s8 *)sym("_gNextSublevel"); nextEnt = (u8 *)sym("_sNextEntranceId"); clockSet = (u8 *)sym("_data_0209f2c0");
+    retSub = (s8 *)sym("_gReturnSublevel"); retEnt = (u8 *)sym("_gReturnEntranceId"); gameOver = (u8 *)sym("_data_0209f204");
+    scene = (void **)sym("_gCurrentScene"); S_wait = sym("__ZN7daPly_c7ST_WAITE");
     starId = (u8 *)sym("_gCurrentStarId"); killPlayer = (void (*)())sym("_KillPlayer");
     gates = (Gate *)sym("?data_ov100_02148390@@3PAUdaStarGateInfo@@A");
     struct { void **p; const char *n; } S[] = {
         {&S_walk, "0211013c"}, {&S_jump, "0211019c"}, {&S_fall, "021101b4"}, {&S_side, "021101e4"}, {&S_back, "0211052c"}, {&S_long, "0211055c"},
         {&S_punch, "02110574"}, {&S_pound, "021105a4"}, {&S_dive, "021105bc"}, {&S_sweep, "0211061c"}, {&S_slide, "02110634"},
         {&S_wall, "021103ac"}, {&S_hang, "0210ffec"}, {&S_yoshi, "02110034"}, {&S_swallow, "0211004c"}, {&S_wind, "02110274"},
-        {&S_fly, "02110214"}, {&S_grate, "0211001c"}};
+        {&S_fly, "02110214"}, {&S_grate, "0211001c"}, {&S_talk, "0211046c"}};
     for (auto &x : S) { char n[40]; snprintf(n, 40, "_data_ov002_%s", x.n); *x.p = sym(n); }
     if (missing) { LOG("this game version is not supported by this Archipelago mod"); return 2; }
     hook("?ChangeState@daPly_c@@QAEHAAUState@1@@Z", (void *)h_change, &o_change);
@@ -431,6 +473,7 @@ extern "C" __declspec(dllexport) int sm64ds_mod_main(const SM64DSModApi *a) {
     hook("?OnTurnIntoEgg@da1up_c@@UAEXAAUdaPly_c@@@Z", (void *)h_upegg, &o_upegg);
     hook("?LoadLevel@@YAXHIHIC@Z", (void *)h_goto, &o_goto);
     hook("?SetNextLevel@@YAXH@Z", (void *)h_leave, &o_leave);
+    hook("?exit_course_hook@?A0x0634a3af@@YAHXZ", (void *)h_exit, &o_exit);
     hook("?InitResources@dScStarSel_c@@UAEHXZ", (void *)h_starsel, &o_starsel);
     capRequest = (u8 *)sym("_gCapIconRequestFlags"); body = (u8 *)sym("_data_02092128");
     stripIds = (int *)sym("?g_rom@?A0x85c5d064@@3PAHA"); stripCount = (int *)sym("?g_nrom@?A0x85c5d064@@3HA");

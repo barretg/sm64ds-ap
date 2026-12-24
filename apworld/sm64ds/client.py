@@ -55,6 +55,8 @@ class SM64DSContext(CommonContext):
         self.writer: asyncio.StreamWriter | None = None
         self.port = 0
         self.process: subprocess.Popen | None = None
+        self.seed = ""
+        self.session = ""       # the session the running game belongs to
 
     # ---- launcher ----
     @property
@@ -73,10 +75,17 @@ class SM64DSContext(CommonContext):
         return True
 
     @property
+    def session_key(self) -> str:
+        return re.sub(r"[^\w-]", "_", f"{self.seed}_{self.team}_{self.slot}")
+
+    @property
     def data_dir(self) -> Path:
         """Per seed and slot: the game save, and how many one-time items were handed out."""
-        key = re.sub(r"[^\w-]", "_", f"{self.seed_name}_{self.team}_{self.slot}")
-        d = Path(Utils.user_path("sm64ds", key))
+        d = Path(Utils.user_path("sm64ds", self.session_key))
+        old = d.with_name(f"None_{self.team}_{self.slot}")      # up to 0.1.0 the seed was missing from the name
+        if not d.exists() and old.is_dir():
+            old.rename(d)
+            logger.info(f"Moved this slot's save from {old.name} to {d.name}.")
         d.mkdir(parents=True, exist_ok=True)
         return d
 
@@ -112,6 +121,7 @@ class SM64DSContext(CommonContext):
         except (OSError, ValueError) as e:
             return logger.error(f"Could not install the Archipelago mod: {e}")
         save = str(self.data_dir / "sm64ds.sav")
+        self.session = self.session_key
         env = {**os.environ, "SM64DS_AP_PORT": str(self.port), "SM64DS_SKIP_INTRO": "1"}
         for leak in ("PYTHONHOME", "PYTHONPATH", "LD_LIBRARY_PATH") if Utils.is_frozen() else ():
             env.pop(leak, None)
@@ -149,19 +159,23 @@ class SM64DSContext(CommonContext):
 
     def tell(self, text: str) -> None:
         if self.writer and not self.writer.is_closing():
-            self.writer.write((text + "\n").encode("ascii", "replace"))
+            self.writer.write((" ".join(text.splitlines()) + "\n").encode("ascii", "replace"))
 
     async def from_game(self, line: str) -> None:
+        if self.slot and self.session_key != self.session:
+            return              # connected to another slot while the game of the previous one is still running
         cmd, _, arg = line.partition(" ")
         if cmd == "L" and arg.isdigit():
             loc = BASE + int(arg)
-            if self.slot and loc in self.server_locations and loc not in self.checked_locations:
+            if not self.slot:                       # offline: CommonClient sends these when it reconnects
+                self.locations_checked.add(loc)
+            elif loc in self.server_locations and loc not in self.checked_locations:
                 self.locations_checked.add(loc)
                 await self.send_msgs([{"cmd": "LocationChecks", "locations": [loc]}])
         elif cmd == "GOAL":
             self.finished_game = True
             await self.send_msgs([{"cmd": "StatusUpdate", "status": ClientStatus.CLIENT_GOAL}])
-        elif cmd == "DEATH" and "DeathLink" in self.tags:
+        elif cmd == "DEATH" and self.slot and "DeathLink" in self.tags:
             await self.send_death(f"{self.player_names[self.slot]} lost a life in Peach's Castle.")
 
     def state(self) -> dict[str, dict[int, int]]:
@@ -204,7 +218,8 @@ class SM64DSContext(CommonContext):
         return v
 
     def push_state(self) -> None:
-        if not self.writer or not self.slot or not self.slot_data:
+        # A reconnect empties the item list first. Everyone owns their starting character, so empty means "not known yet".
+        if not self.writer or not self.slot or not self.slot_data or not self.items_received or self.session_key != self.session:
             return
         for name, values in self.state().items():
             for i, x in values.items():
@@ -235,11 +250,15 @@ class SM64DSContext(CommonContext):
         await self.send_connect()
 
     def on_package(self, cmd: str, args: dict) -> None:
-        if cmd == "Connected":
+        if cmd == "RoomInfo":
+            self.seed = args["seed_name"]
+        elif cmd == "Connected":
             self.slot_data = args["slot_data"]
             Utils.async_start(self.update_death_link(bool(self.slot_data.get("death_link"))))
             logger.info("Connected. Press Play (or type /play) to start the game.")
-        if cmd in ("ReceivedItems", "RoomUpdate") or cmd == "Connected":
+            if self.writer and self.session_key != self.session:
+                logger.warning("The running game belongs to another slot. Close it, then press Play again.")
+        if cmd in ("ReceivedItems", "RoomUpdate", "Connected"):
             self.push_state()
 
     def on_print_json(self, args: dict) -> None:

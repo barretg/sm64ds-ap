@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stand-in AP client for headless mod tests. usage: fakeclient.py PORT SECONDS name[:index]=value ..."""
+"""Stand-in AP client for headless mod tests. usage: fakeclient.py PORT SECONDS name[:index]=value ... [!RAW_LINE ...]"""
 import socket, sys, time
 s = socket.create_server(('127.0.0.1', int(sys.argv[1]))); end = time.time() + int(sys.argv[2]); s.settimeout(1); c = None; buf = b''
 while time.time() < end:
@@ -7,9 +7,10 @@ while time.time() < end:
         if not c:
             c, _ = s.accept(); c.settimeout(1)
             out = ''
-            for a in sys.argv[3:]:
+            for a in [x for x in sys.argv[3:] if x[0] != '!']:
                 k, v = a.split('='); n, _, i = k.partition(':'); out += f'V {n} {i or 0} {v}\n'
-            c.sendall((out + 'GO\nM Hello from the client\n').encode())
+            raw = ''.join(x[1:].replace('_', ' ') + '\n' for x in sys.argv[3:] if x[0] == '!')
+            c.sendall((out + 'GO\nM Hello from the client\n' + raw).encode())
         d = c.recv(4096)
         if not d: c = None; continue
         buf += d
